@@ -14,6 +14,7 @@ import httpx
 
 from eyvan._internal.json_types import JsonObject, model_json
 from eyvan.artifacts import StoredCallableArtifact
+from eyvan.artifacts.managed import ManagedArtifactKind, parse_managed_uri
 from eyvan.records import (
     DEFAULT_MAX_RETRIES,
     AuditEvent,
@@ -34,13 +35,9 @@ from eyvan.records import (
 )
 from eyvan.sdk.client.identity import ClientIdentity
 from eyvan.sdk.client.requests import (
-    capacity_list_params,
-    cell_action_target,
-    managed_result_object_id,
     pool_callable_request,
     pool_request_json,
     pool_workload_request,
-    stored_callable_artifact,
     workload_list_params,
 )
 from eyvan.sdk.client.transport import EyvanUnavailableError, SyncApiTransport, read_deadline
@@ -139,7 +136,14 @@ class EyvanClient:
             headers={"Content-Type": "application/octet-stream"},
             idempotency_key=f"artifact-{artifact.sha256}",
         )
-        return stored_callable_artifact(artifact, str(response.json()["uri"]))
+        uri = str(response.json()["uri"])
+        return StoredCallableArtifact(
+            uri=uri,
+            sha256=artifact.sha256,
+            python=artifact.python,
+            format_version=artifact.format_version,
+            signature=artifact.signature,
+        )
 
     def upload_managed_workspace(
         self,
@@ -164,10 +168,12 @@ class EyvanClient:
     def read_managed_artifact(self, uri: str, *, org_id: str, project_id: str) -> bytes:
         """Read a managed result through the caller's authenticated project scope."""
 
-        object_id = managed_result_object_id(uri)
+        reference = parse_managed_uri(uri)
+        if reference.kind is not ManagedArtifactKind.RESULTS:
+            raise ValueError("authenticated managed reads currently support result artifacts")
         response = self._transport.request_checked(
             "GET",
-            f"/api/v1/artifacts/results/{object_id}",
+            f"/api/v1/artifacts/results/{reference.object_id}",
             params={"org_id": org_id, "project_id": project_id},
         )
         return response.content
@@ -341,16 +347,12 @@ class EyvanClient:
     ) -> list[CapacityPoolResponse]:
         """List enabled pools available to a workload scope, optionally filtered by TPU shape."""
 
-        response = self._transport.request_checked(
-            "GET",
-            "/api/v1/capacity",
-            params=capacity_list_params(
-                org_id=org_id,
-                project_id=project_id,
-                accelerator_type=accelerator_type,
-                capacity_class=capacity_class,
-            ),
-        )
+        params: QueryParams = {"org_id": org_id, "project_id": project_id}
+        if accelerator_type is not None:
+            params["accelerator_type"] = accelerator_type
+        if capacity_class is not None:
+            params["capacity_class"] = capacity_class.value
+        response = self._transport.request_checked("GET", "/api/v1/capacity", params=params)
         return [CapacityPoolResponse.model_validate(item) for item in response.json()["pools"]]
 
     def get_workload(self, workload_id: str) -> WorkloadRecord:
@@ -505,7 +507,8 @@ class EyvanClient:
     ) -> CellRecord:
         """Drain or delete one execution cell."""
 
-        method, path = cell_action_target(cell_id, action)
+        method = "POST" if action == "drain" else "DELETE"
+        path = f"/api/v1/cells/{cell_id}/drain" if action == "drain" else f"/api/v1/cells/{cell_id}"
         response = self._mutating_request(method, path, idempotency_key=idempotency_key)
         return CellRecord.model_validate(response.json())
 

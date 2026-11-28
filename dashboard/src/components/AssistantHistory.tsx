@@ -6,7 +6,6 @@
 import { AlertTriangle, MessageSquare, Pencil, Trash2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 
-import { errorMessage } from "../lib/errorDiagnostics";
 import type { AssistantConversationSummary } from "../types";
 
 /** Methods the history list calls -- always as `client.method(...)`. */
@@ -44,6 +43,8 @@ export function relativeTime(iso: string, now: Date = new Date()): string {
 export const conversationTitle = (conversation: Pick<AssistantConversationSummary, "title">) =>
   conversation.title.trim() || "Untitled chat";
 
+const message = (error: unknown, fallback: string) => (error instanceof Error ? error.message : fallback);
+
 export function AssistantHistory({
   client,
   activeId,
@@ -77,7 +78,7 @@ export function AssistantHistory({
       .catch((failure: unknown) => {
         if (!controller.signal.aborted) {
           setConversations((current) => current ?? []);
-          setError(errorMessage(failure, "Could not read your chats"));
+          setError(message(failure, "Could not read your chats"));
         }
       });
     return () => controller.abort();
@@ -104,7 +105,7 @@ export function AssistantHistory({
       );
       setRenaming(null);
     } catch (failure) {
-      setError(errorMessage(failure, "The chat was not renamed"));
+      setError(message(failure, "The chat was not renamed"));
     } finally {
       setBusyId(null);
     }
@@ -119,7 +120,7 @@ export function AssistantHistory({
       setConfirming(null);
       onDeleted(id);
     } catch (failure) {
-      setError(errorMessage(failure, "The chat was not deleted"));
+      setError(message(failure, "The chat was not deleted"));
     } finally {
       setBusyId(null);
     }

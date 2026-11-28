@@ -8,7 +8,6 @@ import { type BlobLoader, useRunBlob } from "../components/BlobMedia";
 import { EmptyState } from "../components/EmptyState";
 import { LoadingState } from "../components/PageState";
 import { TrackingState } from "../components/TrackingState";
-import { observeThemeMode } from "../lib/useThemeMode";
 import type { EpisodeKind, RunDetail, RunRollout, RunRolloutsOptions, RunRolloutsResponse } from "../types";
 
 export interface RolloutLoaders {
@@ -128,11 +127,12 @@ function RolloutTracks({
     draw();
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(draw);
     if (element.parentElement) observer?.observe(element.parentElement);
-    const disconnectTheme = observeThemeMode(draw);
+    const theme = new MutationObserver(draw);
+    theme.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     globalThis.addEventListener("resize", draw);
     return () => {
       observer?.disconnect();
-      disconnectTheme();
+      theme.disconnect();
       globalThis.removeEventListener("resize", draw);
     };
   }, [rollout, position, namesKey, maxStep]);
@@ -351,7 +351,11 @@ export function RunRollouts({
       })
       .catch((reason: unknown) => {
         if (!controller.signal.aborted)
-          setList({ query, error: reason instanceof Error ? reason : new Error("Unable to load rollouts") });
+          setList((prev) =>
+            prev?.query === query && prev.data
+              ? prev
+              : { query, error: reason instanceof Error ? reason : new Error("Unable to load rollouts") },
+          );
       });
     return () => controller.abort();
   }, [run.run_id, kind, offset, query, loadRollouts, revision]);
@@ -370,10 +374,14 @@ export function RunRollouts({
         })
         .catch((reason: unknown) => {
           if (!controller.signal.aborted)
-            setDetail({
-              query: detailQuery,
-              error: reason instanceof Error ? reason : new Error("Unable to load rollout"),
-            });
+            setDetail((prev) =>
+              prev?.query === detailQuery && prev.data
+                ? prev
+                : {
+                    query: detailQuery,
+                    error: reason instanceof Error ? reason : new Error("Unable to load rollout"),
+                  },
+            );
         });
     return () => controller.abort();
   }, [run.run_id, id, detailQuery, loadRollout, revision]);

@@ -21,7 +21,6 @@ import { ApiError } from "../api/client";
 import type { AuthScope } from "../auth/oidc";
 import { ErrorCard } from "../components/ErrorCard";
 import { StatusBadge } from "../components/StatusBadge";
-import { copyTextToClipboard } from "../lib/clipboard";
 import { formatDateTime } from "../lib/format";
 import type {
   ManagedArtifact,
@@ -80,6 +79,35 @@ const CLI_COMMANDS: Array<{ id: string; label: string; description: string; comm
     command: "eyvan track up --local",
   },
 ];
+
+async function copyText(value: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(value);
+      return true;
+    }
+  } catch {
+    // Fall back when Clipboard API is restricted.
+  }
+  try {
+    const area = document.createElement("textarea");
+    area.value = textFallback(value);
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(area);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function textFallback(value: string): string {
+  return value;
+}
 
 export function StorageTrackingSettings({
   client,
@@ -223,7 +251,7 @@ export function StorageTrackingSettings({
   };
 
   const handleCopy = async (id: string, value: string, message: string) => {
-    const ok = await copyTextToClipboard(value);
+    const ok = await copyText(value);
     if (!ok) return;
     setCopiedId(id);
     onNotify?.(message);

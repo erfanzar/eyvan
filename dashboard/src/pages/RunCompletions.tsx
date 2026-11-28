@@ -4,12 +4,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { Check, ChevronDown, ChevronRight, Copy, Search, X } from "lucide-react";
-import { useEffect, useState } from "react";
-import { LazyLineChart } from "../components/charts/LazyLineChart";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { EmptyState } from "../components/EmptyState";
 import { LoadingState } from "../components/PageState";
 import { TrackingState } from "../components/TrackingState";
-import { copyTextToClipboard } from "../lib/clipboard";
 import type {
   CompletionSort,
   CompletionStatsOptions,
@@ -22,6 +20,7 @@ import type {
   TrackingValue,
 } from "../types";
 
+const LineChart = lazy(() => import("../components/LineChart").then((module) => ({ default: module.LineChart })));
 export interface CompletionLoaders {
   loadCompletions: (id: string, options: RunCompletionsOptions, signal: AbortSignal) => Promise<RunCompletionsResponse>;
   loadCompletion: (id: string, itemId: string, signal: AbortSignal) => Promise<RunCompletion>;
@@ -79,8 +78,7 @@ function CompletionDetail({ group }: { group: RunCompletion }) {
   const allExpanded = rows.length > 0 && open.size === rows.length;
 
   const copyPrompt = () => {
-    void copyTextToClipboard(group.prompt).then((ok) => {
-      if (!ok) return;
+    void navigator.clipboard?.writeText(group.prompt).then(() => {
       setCopiedPrompt(true);
       globalThis.setTimeout(() => setCopiedPrompt(false), 1800);
     });
@@ -293,7 +291,11 @@ export function RunCompletions({
       })
       .catch((reason: unknown) => {
         if (!controller.signal.aborted)
-          setResult({ query, error: reason instanceof Error ? reason : new Error("Unable to load completions") });
+          setResult((prev) =>
+            prev?.query === query && prev.list && prev.stats
+              ? prev
+              : { query, error: reason instanceof Error ? reason : new Error("Unable to load completions") },
+          );
       });
     return () => controller.abort();
   }, [run.run_id, step, sort, offset, query, loadCompletions, loadCompletionStats, revision]);
@@ -323,10 +325,14 @@ export function RunCompletions({
         })
         .catch((reason: unknown) => {
           if (!controller.signal.aborted)
-            setDetail({
-              query: detailQuery,
-              error: reason instanceof Error ? reason : new Error("Unable to load completion group"),
-            });
+            setDetail((prev) =>
+              prev?.query === detailQuery && prev.data
+                ? prev
+                : {
+                    query: detailQuery,
+                    error: reason instanceof Error ? reason : new Error("Unable to load completion group"),
+                  },
+            );
         });
     return () => controller.abort();
   }, [run.run_id, id, detailQuery, loadCompletion, revision]);
@@ -363,7 +369,9 @@ export function RunCompletions({
                 <h4>{key}</h4>
                 <span>{stats.steps.length} steps</span>
               </div>
-              <LazyLineChart series={series} x="step" smoothing={0} />
+              <Suspense fallback={<div className="chart-empty">Loading chart…</div>}>
+                <LineChart series={series} x="step" smoothing={0} />
+              </Suspense>
             </article>
           );
         })}

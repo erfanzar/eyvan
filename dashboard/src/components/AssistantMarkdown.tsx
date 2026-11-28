@@ -6,8 +6,6 @@
 import { Check, Copy } from "lucide-react";
 import { Fragment, useState, type ReactNode } from "react";
 
-import { copyTextToClipboard } from "../lib/clipboard";
-
 /*
  * A deliberately tiny Markdown subset for assistant replies: paragraphs,
  * headings, bullet and numbered lists, `inline code`, **bold** and fenced code
@@ -115,11 +113,13 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
           aria-label={copied ? "Copied" : "Copy code"}
           title="Copy code"
           onClick={() => {
-            void copyTextToClipboard(code).then((ok) => {
-              if (!ok) return;
-              setCopied(true);
-              globalThis.setTimeout(() => setCopied(false), 1600);
-            });
+            void globalThis.navigator?.clipboard
+              ?.writeText(code)
+              .then(() => {
+                setCopied(true);
+                globalThis.setTimeout(() => setCopied(false), 1600);
+              })
+              .catch(() => undefined);
           }}
         >
           {copied ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}

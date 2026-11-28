@@ -4,7 +4,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { observeThemeMode } from "../lib/useThemeMode";
 import type { RunHistogramsResponse } from "../types";
 
 const PAD = { left: 48, right: 12, top: 12, bottom: 38 };
@@ -122,11 +121,12 @@ export function Heatmap({ data }: { data: RunHistogramsResponse }) {
     draw();
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(draw);
     if (element.parentElement) observer?.observe(element.parentElement);
-    const disconnectTheme = observeThemeMode(draw);
+    const theme = new MutationObserver(draw);
+    theme.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     globalThis.addEventListener("resize", draw);
     return () => {
       observer?.disconnect();
-      disconnectTheme();
+      theme.disconnect();
       globalThis.removeEventListener("resize", draw);
     };
   }, [data, columns, safeHovered]);
