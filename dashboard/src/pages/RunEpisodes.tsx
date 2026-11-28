@@ -132,7 +132,11 @@ export function RunEpisodes({
       })
       .catch((reason: unknown) => {
         if (!controller.signal.aborted)
-          setResult({ query, error: reason instanceof Error ? reason : new Error("Unable to load episodes") });
+          setResult((prev) =>
+            prev?.query === query && prev.data
+              ? prev
+              : { query, error: reason instanceof Error ? reason : new Error("Unable to load episodes") },
+          );
       });
     return () => controller.abort();
   }, [
