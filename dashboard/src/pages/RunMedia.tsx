@@ -114,11 +114,7 @@ export function RunMedia({
       })
       .catch((reason: unknown) => {
         if (!controller.signal.aborted)
-          setResult((prev) =>
-            prev?.query === query && prev.media
-              ? prev
-              : { query, error: reason instanceof Error ? reason : new Error("Unable to load media") },
-          );
+          setResult({ query, error: reason instanceof Error ? reason : new Error("Unable to load media") });
       });
     return () => controller.abort();
   }, [run.run_id, offset, query, loadMedia, loadTable, revision]);
@@ -140,14 +136,10 @@ export function RunMedia({
         })
         .catch((reason: unknown) => {
           if (!controller.signal.aborted)
-            setTable((prev) =>
-              prev?.query === tableQuery && prev.data
-                ? prev
-                : {
-                    query: tableQuery,
-                    error: reason instanceof Error ? reason : new Error("Unable to load table"),
-                  },
-            );
+            setTable({
+              query: tableQuery,
+              error: reason instanceof Error ? reason : new Error("Unable to load table"),
+            });
         });
     return () => controller.abort();
   }, [run.run_id, key, step, tableQuery, loadTable, revision]);

@@ -45,11 +45,7 @@ export function RunHistogram({
       })
       .catch((reason: unknown) => {
         if (!controller.signal.aborted)
-          setResult((prev) =>
-            prev?.query === query && prev.data
-              ? prev
-              : { query, error: reason instanceof Error ? reason : new Error("Unable to load histograms") },
-          );
+          setResult({ query, error: reason instanceof Error ? reason : new Error("Unable to load histograms") });
       });
     return () => controller.abort();
   }, [runId, metricKey, x, query, loadHistograms, revision]);
