@@ -68,4 +68,5 @@ class EasyDeLSetup(_runtime.EasyDeLSetup):
         args: tuple[str, ...] = ("--repo", repository, "--ref", commit, "--accelerator", self.accelerator)
         if self.torch_cpu:
             args += ("--torch-cpu",)
+
         return WorkloadSetup(script=SCRIPT_PATH.read_text(encoding="utf-8"), args=args)
