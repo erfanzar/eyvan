@@ -20,7 +20,6 @@ from eyvan.records import (
     CapacityPoolRecord,
     CellRecord,
     CellStageRecord,
-    CellState,
     CredentialRotationRecord,
     ExpansionAdmissionRecord,
     ExpansionAdmissionState,
@@ -32,7 +31,6 @@ from eyvan.records import (
     InferenceReplicaState,
     InviteRecord,
     LeaseRecord,
-    LeaseState,
     ManagedArtifactRecord,
     ManagedArtifactState,
     OrganizationRecord,
@@ -134,12 +132,7 @@ class RepositorySession(tp.Protocol):
 
     async def get_cell(self, cell_id: str) -> CellRecord | None: ...
 
-    async def list_cells(
-        self,
-        *,
-        state: CellState | None = None,
-        states: frozenset[CellState] | None = None,
-    ) -> list[CellRecord]: ...
+    async def list_cells(self) -> list[CellRecord]: ...
 
     async def list_child_workloads(self, parent_workload_id: str) -> list[WorkloadRecord]: ...
 
@@ -161,8 +154,6 @@ class RepositorySession(tp.Protocol):
         org_id: str | None = None,
         project_id: str | None = None,
         workload_id: str | None = None,
-        state: LeaseState | None = None,
-        states: frozenset[LeaseState] | None = None,
     ) -> list[LeaseRecord]: ...
 
     async def put_lease(self, lease: LeaseRecord) -> None: ...
