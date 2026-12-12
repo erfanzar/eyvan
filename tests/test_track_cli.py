@@ -40,7 +40,6 @@ def supervisor(tmp_path):
         argument_reader=arguments.get,
         process_terminator=lambda pid: live.discard(pid),
         process_killer=lambda pid: live.discard(pid),
-        prefer_native=False,
     )
     return instance, launches, live, arguments
 
