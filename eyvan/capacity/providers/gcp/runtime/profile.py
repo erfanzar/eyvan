@@ -18,10 +18,6 @@ from urllib.parse import urlsplit
 
 from eyvan._internal.json_types import JsonObject, is_json_object
 from eyvan._internal.owner_only_store import OwnerOnlyFileStore
-from eyvan.capacity.providers.gcp.runtime.binary_bootstrap import (
-    NativeWorkerBinaryError,
-    normalize_native_worker_binary_uri,
-)
 
 DEFAULT_GCP_NATIVE_RUNTIME_PROFILE_PATH = Path("~/.eyvan/gcp-native-runtime.json")
 #: Where the profile-owned local agent keeps its fleet-state document when the
@@ -65,7 +61,6 @@ class GcpNativeRuntimeProfile:
     agent_shared_secret: str = field(repr=False)
     native_worker_root_secret: str = field(repr=False)
     native_worker_wheel_uri: str | None = None
-    native_worker_binary_uri: str | None = None
     version: int = GCP_NATIVE_RUNTIME_PROFILE_VERSION
 
     def __post_init__(self) -> None:
@@ -97,20 +92,13 @@ class GcpNativeRuntimeProfile:
             "native_worker_wheel_uri",
             _normalize_native_worker_wheel_uri(self.native_worker_wheel_uri, artifact_root_uri=artifact_root_uri),
         )
-        try:
-            normalized_binary_uri = normalize_native_worker_binary_uri(
-                self.native_worker_binary_uri, artifact_root_uri=artifact_root_uri
-            )
-        except NativeWorkerBinaryError as exc:
-            raise GcpNativeRuntimeProfileError(str(exc)) from exc
-        object.__setattr__(self, "native_worker_binary_uri", normalized_binary_uri)
         if self.agent_shared_secret == self.native_worker_root_secret:
             raise GcpNativeRuntimeProfileError("agent and native worker secrets must be distinct")
 
     def as_document(self) -> JsonObject:
         """Return the versioned JSON document persisted by the profile store."""
 
-        document: JsonObject = {
+        return {
             "schema": GCP_NATIVE_RUNTIME_PROFILE_SCHEMA,
             "version": self.version,
             "project_id": self.project_id,
@@ -119,9 +107,6 @@ class GcpNativeRuntimeProfile:
             "native_worker_root_secret": self.native_worker_root_secret,
             "native_worker_wheel_uri": self.native_worker_wheel_uri,
         }
-        if self.native_worker_binary_uri is not None:
-            document["native_worker_binary_uri"] = self.native_worker_binary_uri
-        return document
 
     @property
     def fleet_state_uri(self) -> str:
@@ -160,7 +145,6 @@ class GcpNativeRuntimeProfile:
             "agent_shared_secret",
             "native_worker_root_secret",
             "native_worker_wheel_uri",
-            "native_worker_binary_uri",
         }
         unexpected = sorted(set(document).difference(expected_keys))
         if unexpected:
@@ -181,7 +165,6 @@ class GcpNativeRuntimeProfile:
             agent_shared_secret=_required_document_string(document, "agent_shared_secret"),
             native_worker_root_secret=_required_document_string(document, "native_worker_root_secret"),
             native_worker_wheel_uri=_optional_document_string(document, "native_worker_wheel_uri"),
-            native_worker_binary_uri=_optional_document_string(document, "native_worker_binary_uri"),
             version=version,
         )
 
@@ -235,7 +218,6 @@ class GcpNativeRuntimeProfileStore:
         project_id: str,
         artifact_root_uri: str,
         native_worker_wheel_uri: str | None = None,
-        native_worker_binary_uri: str | None = None,
     ) -> GcpNativeRuntimeProfile:
         """Create a new profile with two independent cryptographically random secrets.
 
@@ -253,7 +235,6 @@ class GcpNativeRuntimeProfileStore:
             agent_shared_secret=agent_shared_secret,
             native_worker_root_secret=native_worker_root_secret,
             native_worker_wheel_uri=native_worker_wheel_uri,
-            native_worker_binary_uri=native_worker_binary_uri,
         )
         self._store.prepare_parent_directory()
         self._store.create_exclusive(_encode_profile(profile), validate_on_exists=True)
@@ -265,7 +246,6 @@ class GcpNativeRuntimeProfileStore:
         project_id: str,
         artifact_root_uri: str,
         native_worker_wheel_uri: str | None = None,
-        native_worker_binary_uri: str | None = None,
     ) -> GcpNativeRuntimeProfile:
         """Load the stable profile, creating it once when it is absent."""
 
@@ -276,13 +256,6 @@ class GcpNativeRuntimeProfileStore:
             artifact_root_uri=normalized_artifact_root_uri,
         )
         try:
-            normalized_native_worker_binary_uri = normalize_native_worker_binary_uri(
-                native_worker_binary_uri,
-                artifact_root_uri=normalized_artifact_root_uri,
-            )
-        except NativeWorkerBinaryError as exc:
-            raise GcpNativeRuntimeProfileError(str(exc)) from exc
-        try:
             existing = self.load()
         except FileNotFoundError:
             try:
@@ -290,7 +263,6 @@ class GcpNativeRuntimeProfileStore:
                     project_id=normalized_project_id,
                     artifact_root_uri=normalized_artifact_root_uri,
                     native_worker_wheel_uri=normalized_native_worker_wheel_uri,
-                    native_worker_binary_uri=normalized_native_worker_binary_uri,
                 )
             except FileExistsError:
                 existing = self.load()
@@ -300,10 +272,6 @@ class GcpNativeRuntimeProfileStore:
             or (
                 normalized_native_worker_wheel_uri is not None
                 and existing.native_worker_wheel_uri != normalized_native_worker_wheel_uri
-            )
-            or (
-                normalized_native_worker_binary_uri is not None
-                and existing.native_worker_binary_uri != normalized_native_worker_binary_uri
             )
         ):
             raise GcpNativeRuntimeProfileError(
