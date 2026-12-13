@@ -3,7 +3,16 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Plain OpenSSH transport: destinations, argv builders, remote commands, and local tunnels."""
+"""Plain OpenSSH as a transport: destinations, argv, remote commands and local tunnels.
+
+Nothing here fixes a user, key, port or timing. A destination's user is optional
+so the operator's own ``~/.ssh/config`` decides it, exactly as ``ssh HOST`` does;
+tunnel ports are chosen by the operating system and recorded by the caller; every
+timing lives on :class:`SshOptions`.
+
+Argv is always built as a list and passed without a shell. Remote command strings
+are the only shell text, and callers build them with :func:`shlex.join`.
+"""
 
 from __future__ import annotations
 
@@ -22,7 +31,6 @@ import typing as tp
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from eyvan._internal.owner_only_store import atomic_write_text
 from eyvan._internal.subprocess_env import provider_cli_env
 
 _USER = re.compile(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}")
@@ -33,7 +41,7 @@ _POLICIES = frozenset({"yes", "no", "accept-new", "ask", "off"})
 
 
 class SshError(RuntimeError):
-    """An SSH transport operation failed."""
+    """An SSH transport operation failed; messages never contain input that was sent."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,15 +62,20 @@ class SshDestination:
 
     @classmethod
     def parse(cls, value: str) -> SshDestination:
-        user, sep, host = value.strip().removeprefix("ssh://").rpartition("@")
-        if sep and not user:
+        """Parse ``[ssh://][user@]host``; options, paths and shell syntax are refused."""
+
+        text = value.strip().removeprefix("ssh://")
+        user, separator, host = text.rpartition("@")
+        if separator and not user:
             raise ValueError(f"invalid SSH destination {value!r}")
         if host.startswith("[") and host.endswith("]"):
             host = host[1:-1]
-        return cls(host=host, user=user if sep else None)
+        return cls(host=host, user=user if separator else None)
 
     @property
     def ip(self) -> str | None:
+        """Return the canonical IP literal, or ``None`` for a host name."""
+
         try:
             return str(ipaddress.ip_address(self.host))
         except ValueError:
@@ -70,19 +83,35 @@ class SshDestination:
 
     @property
     def target(self) -> str:
+        """Return the argument ``ssh`` takes."""
+
         return f"{self.user}@{self.host}" if self.user else self.host
 
     def remote_path(self, path: str) -> str:
+        """Return an ``scp`` remote operand for ``path`` on this destination."""
+
         host = f"[{self.host}]" if ":" in self.host else self.host
         return f"{self.user + '@' if self.user else ''}{host}:{path}"
 
     def with_host(self, host: str) -> SshDestination:
+        """Return the same user on another host (another VM of one slice)."""
+
         return SshDestination(host=host, user=self.user)
 
 
 @dataclass(frozen=True, slots=True)
 class SshOptions:
-    """SSH timing and policy options set by Eyvan."""
+    """Every SSH timing and policy Eyvan sets; anything else is the operator's ssh config.
+
+    Attributes:
+        connect_timeout_s: Seconds ``ssh`` waits for a TCP connection.
+        command_timeout_s: Seconds Eyvan waits for one remote command.
+        keepalive_interval_s: Seconds between keepalives on long connections.
+        keepalive_count: Missed keepalives before a connection is declared dead.
+        host_key_policy: ``StrictHostKeyChecking`` value.
+        batch_mode: Never prompt (a prompt would hang a non-interactive caller).
+        extra: Additional ``KEY=VALUE`` ``-o`` options.
+    """
 
     connect_timeout_s: int = 15
     command_timeout_s: float = 600.0
@@ -106,6 +135,8 @@ class SshOptions:
                 raise ValueError(f"SSH option {option!r} must be KEY=VALUE without shell syntax")
 
     def argv(self) -> tuple[str, ...]:
+        """Return the ``-o`` arguments these options mean."""
+
         options = [
             f"ConnectTimeout={self.connect_timeout_s}",
             f"ServerAliveInterval={self.keepalive_interval_s}",
@@ -119,7 +150,7 @@ class SshOptions:
 
 @dataclass(frozen=True, slots=True)
 class LocalForward:
-    """``-L bind:local_port:remote_host:remote_port`` specification."""
+    """``-L bind:local_port:remote_host:remote_port``, resolved on the far side."""
 
     local_port: int
     remote_host: str
@@ -147,27 +178,30 @@ def ssh_argv(
     jump: SshDestination | None = None,
     forwards: tp.Sequence[LocalForward] = (),
 ) -> tuple[str, ...]:
-    """Build ``ssh`` argv; with ``command=None`` it holds ``forwards`` open."""
+    """Build ``ssh`` argv; with ``command=None`` it only holds ``forwards`` open."""
 
-    return (
-        "ssh",
-        *options.argv(),
-        *(("-J", jump.target) if jump is not None else ()),
-        *(part for forward in forwards for part in ("-L", forward.spec)),
-        *(
-            ("-N", "-o", "ExitOnForwardFailure=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none")
-            if command is None
-            else ()
-        ),
-        "--",
-        destination.target,
-        *((command,) if command is not None else ()),
-    )
+    argv: list[str] = ["ssh", *options.argv()]
+    if jump is not None:
+        argv.extend(("-J", jump.target))
+    for forward in forwards:
+        argv.extend(("-L", forward.spec))
+    if command is None:
+        # A held tunnel must own its connection. With the operator's
+        # ``ControlMaster auto``, ``ssh -N -L`` hands its forwards to a shared
+        # master and exits at once, so the supervised process would
+        # never be the thing holding the ports, and its death would mean nothing.
+        argv.extend(("-N", "-o", "ExitOnForwardFailure=yes", "-o", "ControlMaster=no", "-o", "ControlPath=none"))
+    argv.extend(("--", destination.target))
+    if command is not None:
+        argv.append(command)
+    return tuple(argv)
 
 
 def scp_argv(
     local: Path, destination: SshDestination, remote_dir: str, *, options: SshOptions, jump: SshDestination | None = None
 ) -> tuple[str, ...]:
+    """Build ``scp`` argv copying one local file into ``remote_dir``."""
+
     return (
         "scp",
         *options.argv(),
@@ -179,19 +213,43 @@ def scp_argv(
 
 
 class SshRunner(tp.Protocol):
+    """Run one argv; the same shape as the gcloud runner, so steps share one boundary."""
+
     def __call__(
         self, args: tp.Sequence[str], *, stdin_text: str | None, timeout: float
     ) -> subprocess.CompletedProcess[str]: ...
 
 
 def run_ssh(args: tp.Sequence[str], *, stdin_text: str | None, timeout: float) -> subprocess.CompletedProcess[str]:
-    io_kwargs: dict[str, tp.Any] = {"stdin": subprocess.DEVNULL} if stdin_text is None else {"input": stdin_text}
+    """Run ``ssh``/``scp`` without a shell, with interpreter-steering variables removed."""
+
+    if stdin_text is None:
+        return subprocess.run(
+            list(args),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env=provider_cli_env(),
+        )
     return subprocess.run(
-        list(args), capture_output=True, text=True, timeout=timeout, check=False, env=provider_cli_env(), **io_kwargs
+        list(args),
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+        env=provider_cli_env(),
     )
 
 
 def free_local_ports(count: int, *, bind: str = "127.0.0.1") -> tuple[int, ...]:
+    """Ask the operating system for ``count`` distinct free TCP ports on ``bind``.
+
+    The sockets are held open together so the kernel cannot hand out one port twice.
+    """
+
     if count < 1:
         raise ValueError("count must be positive")
     sockets: list[socket.socket] = []
@@ -200,13 +258,30 @@ def free_local_ports(count: int, *, bind: str = "127.0.0.1") -> tuple[int, ...]:
             listener = socket.socket(socket.AF_INET6 if ":" in bind else socket.AF_INET, socket.SOCK_STREAM)
             sockets.append(listener)
             listener.bind((bind, 0))
-        return tuple(int(s.getsockname()[1]) for s in sockets)
+        return tuple(int(listener.getsockname()[1]) for listener in sockets)
     finally:
-        for s in sockets:
-            s.close()
+        for listener in sockets:
+            listener.close()
+
+
+def port_is_open(host: str, port: int, timeout: float) -> bool:
+    """Return whether something accepts TCP connections at ``host:port``."""
+
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def probe_tcp(host: str, port: int, timeout: float) -> str:
+    """Classify a TCP connect: ``open``, ``refused`` (host reached, nothing listening) or ``filtered``.
+
+    A firewall that drops packets looks like a timeout; a reachable host with no
+    listener answers with a reset. The difference is what tells Eyvan whether a
+    worker port will be reachable once a worker listens on it.
+    """
+
     try:
         with socket.create_connection((host, port), timeout=timeout):
             return "open"
@@ -214,10 +289,6 @@ def probe_tcp(host: str, port: int, timeout: float) -> str:
         return "refused"
     except OSError:
         return "filtered"
-
-
-def port_is_open(host: str, port: int, timeout: float) -> bool:
-    return probe_tcp(host, port, timeout) == "open"
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,7 +305,8 @@ class SshTunnelSpec:
             raise ValueError(f"invalid tunnel key {self.key!r}")
         if not self.forwards:
             raise ValueError("a tunnel needs at least one forward")
-        if len({f.local_port for f in self.forwards}) != len(self.forwards):
+        ports = [forward.local_port for forward in self.forwards]
+        if len(set(ports)) != len(ports):
             raise ValueError("tunnel local ports must be distinct")
 
     def argv(self) -> tuple[str, ...]:
@@ -251,11 +323,19 @@ def _process_command(pid: int) -> str | None:
     return text if completed.returncode == 0 and text else None
 
 
+def _default_tunnel_directory() -> Path:
+    return Path("~/.eyvan/tunnels").expanduser()
+
+
 @dataclass
 class SshTunnelManager:
-    """Start, reuse, and stop SSH tunnels across processes, recorded by key on disk."""
+    """Start, reuse and stop tunnels across processes, recorded by key on disk.
 
-    directory: Path = field(default_factory=lambda: Path("~/.eyvan/tunnels").expanduser())
+    The CLI and the cell agent share one directory, so a tunnel the CLI opened is
+    the one the agent later keeps alive, and either can replace a dead one.
+    """
+
+    directory: Path = field(default_factory=_default_tunnel_directory)
     startup_timeout_s: float = 30.0
     popen: tp.Callable[..., tp.Any] = subprocess.Popen
     process_command: tp.Callable[[int], str | None] = _process_command
@@ -272,7 +352,8 @@ class SshTunnelManager:
     @contextlib.contextmanager
     def _locked(self, key: str) -> tp.Iterator[None]:
         self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        descriptor = os.open(self._paths(key)[1], os.O_CREAT | os.O_RDWR, 0o600)
+        _, lock_path, _ = self._paths(key)
+        descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX)
             yield
@@ -281,34 +362,43 @@ class SshTunnelManager:
             os.close(descriptor)
 
     def _record(self, key: str) -> dict[str, tp.Any] | None:
+        record_path, _, _ = self._paths(key)
         try:
-            doc = json.loads(self._paths(key)[0].read_text(encoding="utf-8"))
+            document = json.loads(record_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-        return doc if isinstance(doc, dict) and isinstance(doc.get("pid"), int) else None
+        return document if isinstance(document, dict) and isinstance(document.get("pid"), int) else None
 
     def _alive(self, record: dict[str, tp.Any]) -> bool:
         pid = int(record["pid"])
-        if (child := self._children.get(pid)) is not None:
+        child = self._children.get(pid)
+        if child is not None:
             return bool(child.poll() is None)
-        cmd = self.process_command(pid)
-        return cmd is not None and "ssh" in cmd and str(record.get("first_forward", "")) in cmd
-
-    def _all_ports_open(self, spec: SshTunnelSpec) -> bool:
-        return all(self.port_open(f.bind, f.local_port, 1.0) for f in spec.forwards)
+        command = self.process_command(pid)
+        # A recycled PID belongs to some other program; never treat it as ours.
+        return command is not None and "ssh" in command and str(record.get("first_forward", "")) in command
 
     def _healthy(self, spec: SshTunnelSpec, record: dict[str, tp.Any] | None) -> bool:
         return (
             record is not None
             and record.get("fingerprint") == spec.fingerprint
             and self._alive(record)
-            and self._all_ports_open(spec)
+            and all(self.port_open(forward.bind, forward.local_port, 1.0) for forward in spec.forwards)
         )
 
     def status(self, spec: SshTunnelSpec) -> bool:
+        """Return whether ``spec``'s tunnel is running and every local port answers."""
+
         return self._healthy(spec, self._record(spec.key))
 
     def ensure(self, spec: SshTunnelSpec) -> bool:
+        """Make ``spec``'s tunnel run; return ``True`` when this call started it.
+
+        Raises:
+            SshError: When the tunnel cannot be brought up; the message carries
+                ssh's own last diagnostic line, never forwarded traffic.
+        """
+
         with self._locked(spec.key):
             record = self._record(spec.key)
             if self._healthy(spec, record):
@@ -327,25 +417,26 @@ class SshTunnelManager:
                     close_fds=True,
                     env=provider_cli_env(),
                 )
-            pid = int(process.pid)
-            self._children[pid] = process
+            self._children[int(process.pid)] = process
             document = {
-                "pid": pid,
+                "pid": int(process.pid),
                 "fingerprint": spec.fingerprint,
                 "first_forward": spec.forwards[0].spec,
                 "entry": spec.entry.target,
-                "ports": [f.local_port for f in spec.forwards],
+                "ports": [forward.local_port for forward in spec.forwards],
             }
-            atomic_write_text(record_path, json.dumps(document), mode=0o600)
+            temporary = record_path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(document), encoding="utf-8")
+            os.chmod(temporary, 0o600)
+            temporary.replace(record_path)
             deadline = self.clock() + self.startup_timeout_s
             while True:
                 if process.poll() is not None:
-                    self._children.pop(pid, None)
                     raise SshError(f"ssh tunnel to {spec.entry.target} exited: {self._last_log_line(log_path)}")
-                if self._all_ports_open(spec):
+                if all(self.port_open(forward.bind, forward.local_port, 1.0) for forward in spec.forwards):
                     return True
                 if self.clock() >= deadline:
-                    self._terminate(pid)
+                    self._terminate(int(process.pid))
                     raise SshError(
                         f"ssh tunnel to {spec.entry.target} did not open its ports within "
                         f"{self.startup_timeout_s:.0f}s: {self._last_log_line(log_path)}"
@@ -353,20 +444,24 @@ class SshTunnelManager:
                 self.sleep(0.2)
 
     def stop(self, key: str) -> bool:
+        """Stop the recorded tunnel for ``key``; ``False`` when none was running."""
+
         with self._locked(key):
             record = self._record(key)
+            record_path, _, _ = self._paths(key)
             stopped = False
             if record is not None and self._alive(record):
                 self._terminate(int(record["pid"]))
                 stopped = True
             with contextlib.suppress(FileNotFoundError):
-                self._paths(key)[0].unlink()
+                record_path.unlink()
             return stopped
 
     def _terminate(self, pid: int) -> None:
         with contextlib.suppress(ProcessLookupError):
             os.kill(pid, signal.SIGTERM)
-        if (child := self._children.pop(pid, None)) is not None:
+        child = self._children.pop(pid, None)
+        if child is not None:
             with contextlib.suppress(Exception):
                 child.wait(timeout=5)
 
