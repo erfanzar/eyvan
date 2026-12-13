@@ -14,8 +14,9 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,21 +24,19 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Map, Value};
 
 use crate::executor::{
-    atomic_write_bytes, atomic_write_json, bad_cfg, build_checkpoint_spec, build_diagnostic_env,
-    format_cross_region_ban_message, init_private_dirs, internal, json_object, load_json_object,
-    parse_submission_spec, read_checkpoint_receipt_uri, record_bool, record_env_map,
-    record_hash_name, record_nonempty_str, record_status, resolve_checkpoint_uri,
-    rewrite_workload_entrypoint, sanitize_slug, setsid_pre_exec, supersede_timing,
-    validate_record_fence, validate_strict_env_entry, BoxFuture, DurableStateStore,
-    ExecutionBackend, ExecutorError, FenceInspection, FileLock, CHECKPOINT_RECEIPT_PATH_ENV,
-    CROSS_REGION_TRANSFER_BANNED_EXIT_CODE, CROSS_REGION_TRANSFER_BANNED_REASON,
-    RECLAIM_NOTICE_PATH_ENV,
+    atomic_write_bytes, atomic_write_json, extract_spec_environment,
+    format_cross_region_ban_message, is_valid_shell_identifier, load_json_object,
+    read_checkpoint_receipt_uri, record_hash_name, rewrite_workload_entrypoint, validate_gang,
+    validate_record_fence, without_distributed_topology_overrides, BoxFuture, ExecutionBackend,
+    ExecutorError, FileLock, CHECKPOINT_RECEIPT_PATH_ENV, CROSS_REGION_TRANSFER_BANNED_EXIT_CODE,
+    CROSS_REGION_TRANSFER_BANNED_REASON, RECLAIM_NOTICE_PATH_ENV,
 };
 use crate::log_records::{parse_journal_json, parse_journal_json_with_host, LogPage};
 use crate::models::{
     sha256_hex, utcnow_iso, ExecutionWorkloadObservation, ExecutionWorkloadStatus, MutationModel,
 };
 use crate::redact::redact_secret_material;
+use crate::stage_executor::create_private_dir_all;
 
 const OUTPUT_SUPPRESSED: &str = "output suppressed for secret-bearing execution";
 const UNRECOVERABLE_INDETERMINATE_FIELD: &str = "indeterminate_unrecoverable";
@@ -55,16 +54,6 @@ pub struct SystemdCommandResult {
     pub returncode: i32,
     pub stdout: String,
     pub stderr: String,
-}
-
-impl SystemdCommandResult {
-    fn error(stderr: impl Into<String>) -> Self {
-        Self {
-            returncode: 127,
-            stdout: String::new(),
-            stderr: stderr.into(),
-        }
-    }
 }
 
 pub trait SystemdCommandRunner: Send + Sync {
@@ -130,11 +119,13 @@ impl ChildReapGuard {
                     self.child = None;
                     return Some(status.code().unwrap_or(1));
                 }
-                Ok(None) if Instant::now() >= deadline => {
-                    self.kill_and_reap();
-                    return None;
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        self.kill_and_reap();
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
                 }
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
                 Err(_) => {
                     self.kill_and_reap();
                     return Some(127);
@@ -172,7 +163,11 @@ impl RealSystemdCommandRunner {
         max_bytes: usize,
     ) -> SystemdCommandResult {
         if args.is_empty() {
-            return SystemdCommandResult::error("empty systemd command");
+            return SystemdCommandResult {
+                returncode: 127,
+                stdout: String::new(),
+                stderr: "empty systemd command".to_string(),
+            };
         }
         let mut cmd = Command::new(&args[0]);
         cmd.args(&args[1..])
@@ -180,157 +175,196 @@ impl RealSystemdCommandRunner {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         unsafe {
-            cmd.pre_exec(setsid_pre_exec);
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
         }
         let mut child = match cmd.spawn() {
             Ok(c) => c,
-            Err(err) => return SystemdCommandResult::error(err.to_string()),
+            Err(err) => {
+                return SystemdCommandResult {
+                    returncode: 127,
+                    stdout: String::new(),
+                    stderr: err.to_string(),
+                };
+            }
         };
-        let mut pipes = [
-            child.stdout.take().map(Pipe::Out),
-            child.stderr.take().map(Pipe::Err),
-        ];
-        for fd in pipes.iter().flatten().map(Pipe::fd) {
-            set_nonblocking(fd);
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        if let Some(ref p) = stdout_pipe {
+            set_nonblocking(p.as_raw_fd());
+        }
+        if let Some(ref p) = stderr_pipe {
+            set_nonblocking(p.as_raw_fd());
         }
         let mut guard = ChildReapGuard::new(child);
-        let timeout_msg = if max_lines.is_some() {
-            "journalctl page read timed out"
-        } else {
-            "systemd command timed out"
-        };
-        let deadline = Instant::now() + timeout.max(Duration::from_millis(10));
-        let (mut out_buf, mut err_buf, mut scanned, mut lines, mut chunk) =
-            (Vec::new(), Vec::new(), 0usize, 0usize, [0u8; 64 * 1024]);
 
-        while pipes[0].is_some() || pipes[1].is_some() {
+        let deadline = Instant::now() + timeout.max(Duration::from_millis(10));
+        let mut out_buf: Vec<u8> = Vec::new();
+        let mut err_buf: Vec<u8> = Vec::new();
+        let mut scanned = 0usize;
+        let mut lines = 0usize;
+        let mut chunk = [0u8; 64 * 1024];
+
+        while stdout_pipe.is_some() || stderr_pipe.is_some() {
             let now = Instant::now();
             if now >= deadline {
                 guard.kill_and_reap();
-                return SystemdCommandResult::error(timeout_msg);
+                return SystemdCommandResult {
+                    returncode: 127,
+                    stdout: String::new(),
+                    stderr: if max_lines.is_some() {
+                        "journalctl page read timed out".to_string()
+                    } else {
+                        "systemd command timed out".to_string()
+                    },
+                };
             }
             let remaining_ms =
-                (deadline - now).as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
-            let mut pfds = [libc::pollfd {
-                fd: -1,
-                events: 0,
-                revents: 0,
-            }; 2];
-            let mut slots = [0usize; 2];
-            let mut nfds = 0usize;
-            for (slot, pipe) in pipes.iter().enumerate() {
-                if let Some(p) = pipe {
-                    pfds[nfds] = libc::pollfd {
-                        fd: p.fd(),
-                        events: libc::POLLIN,
-                        revents: 0,
-                    };
-                    slots[nfds] = slot;
-                    nfds += 1;
-                }
+                (deadline - now).as_millis().min(i32::MAX as u128).max(1) as libc::c_int;
+
+            let mut poll_fds: Vec<libc::pollfd> = Vec::with_capacity(2);
+            let mut tags: Vec<u8> = Vec::with_capacity(2);
+            if let Some(ref p) = stdout_pipe {
+                poll_fds.push(libc::pollfd {
+                    fd: p.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                tags.push(0);
             }
-            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, remaining_ms) };
+            if let Some(ref p) = stderr_pipe {
+                poll_fds.push(libc::pollfd {
+                    fd: p.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                tags.push(1);
+            }
+            let rc = unsafe {
+                libc::poll(
+                    poll_fds.as_mut_ptr(),
+                    poll_fds.len() as libc::nfds_t,
+                    remaining_ms,
+                )
+            };
             if rc < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
                 guard.kill_and_reap();
-                return SystemdCommandResult::error(format!("poll failed: {err}"));
+                return SystemdCommandResult {
+                    returncode: 127,
+                    stdout: String::new(),
+                    stderr: format!("poll failed: {err}"),
+                };
             }
             if rc == 0 {
                 continue;
             }
-            for idx in 0..nfds {
-                if pfds[idx].revents == 0 {
+
+            for (idx, pfd) in poll_fds.iter().enumerate() {
+                if pfd.revents == 0 {
                     continue;
                 }
-                let slot = slots[idx];
+                let is_stdout = tags[idx] == 0;
                 loop {
-                    let n =
-                        unsafe { libc::read(pfds[idx].fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+                    let n = unsafe {
+                        libc::read(pfd.fd, chunk.as_mut_ptr() as *mut libc::c_void, chunk.len())
+                    };
                     if n > 0 {
                         let data = &chunk[..n as usize];
-                        if slot == 0 {
-                            if let Some(limit) = max_lines {
+                        if is_stdout {
+                            if let Some(line_limit) = max_lines {
                                 out_buf.extend_from_slice(data);
                                 while let Some(rel) =
                                     out_buf[scanned..].iter().position(|&b| b == b'\n')
                                 {
                                     scanned += rel + 1;
                                     lines += 1;
-                                    if lines >= limit.max(1) {
+                                    if lines >= line_limit.max(1) {
+                                        if scanned > max_bytes {
+                                            guard.kill_and_reap();
+                                            return SystemdCommandResult {
+                                                returncode: 127,
+                                                stdout: String::new(),
+                                                stderr: "journalctl page exceeds byte limit"
+                                                    .to_string(),
+                                            };
+                                        }
                                         guard.kill_and_reap();
-                                        return if scanned > max_bytes {
-                                            SystemdCommandResult::error(
-                                                "journalctl page exceeds byte limit",
-                                            )
-                                        } else {
-                                            SystemdCommandResult {
-                                                returncode: 0,
-                                                stdout: String::from_utf8_lossy(
-                                                    &out_buf[..scanned],
-                                                )
+                                        return SystemdCommandResult {
+                                            returncode: 0,
+                                            stdout: String::from_utf8_lossy(&out_buf[..scanned])
                                                 .into_owned(),
-                                                stderr: String::new(),
-                                            }
+                                            stderr: String::new(),
                                         };
                                     }
                                 }
                                 if out_buf.len() > max_bytes {
                                     guard.kill_and_reap();
-                                    return SystemdCommandResult::error(
-                                        "journalctl page exceeds byte limit",
-                                    );
+                                    return SystemdCommandResult {
+                                        returncode: 127,
+                                        stdout: String::new(),
+                                        stderr: "journalctl page exceeds byte limit".to_string(),
+                                    };
                                 }
                             } else if out_buf.len() < max_bytes {
-                                out_buf.extend_from_slice(
-                                    &data[..(max_bytes - out_buf.len()).min(data.len())],
-                                );
+                                let take = (max_bytes - out_buf.len()).min(data.len());
+                                out_buf.extend_from_slice(&data[..take]);
                             }
                         } else {
                             err_buf.extend_from_slice(data);
                             if err_buf.len() > MAX_SYSTEMD_STDERR_BYTES {
-                                err_buf.drain(..err_buf.len() - MAX_SYSTEMD_STDERR_BYTES);
+                                let drop_n = err_buf.len() - MAX_SYSTEMD_STDERR_BYTES;
+                                err_buf.drain(..drop_n);
                             }
                         }
-                    } else if n < 0 {
-                        match std::io::Error::last_os_error().kind() {
-                            std::io::ErrorKind::WouldBlock => break,
-                            std::io::ErrorKind::Interrupted => continue,
-                            _ => {
-                                pipes[slot] = None;
-                                break;
-                            }
+                    } else if n == 0 {
+                        if is_stdout {
+                            stdout_pipe = None;
+                        } else {
+                            stderr_pipe = None;
                         }
+                        break;
                     } else {
-                        pipes[slot] = None;
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::WouldBlock {
+                            break;
+                        }
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        if is_stdout {
+                            stdout_pipe = None;
+                        } else {
+                            stderr_pipe = None;
+                        }
                         break;
                     }
                 }
             }
         }
+
         let Some(returncode) = guard.wait_until(deadline) else {
-            return SystemdCommandResult::error(timeout_msg);
+            return SystemdCommandResult {
+                returncode: 127,
+                stdout: String::new(),
+                stderr: if max_lines.is_some() {
+                    "journalctl page read timed out".to_string()
+                } else {
+                    "systemd command timed out".to_string()
+                },
+            };
         };
         SystemdCommandResult {
             returncode,
             stdout: String::from_utf8_lossy(&out_buf).into_owned(),
             stderr: String::from_utf8_lossy(&err_buf).into_owned(),
-        }
-    }
-}
-
-enum Pipe {
-    Out(std::process::ChildStdout),
-    Err(std::process::ChildStderr),
-}
-
-impl Pipe {
-    fn fd(&self) -> libc::c_int {
-        match self {
-            Pipe::Out(p) => p.as_raw_fd(),
-            Pipe::Err(p) => p.as_raw_fd(),
         }
     }
 }
@@ -360,7 +394,11 @@ impl BootIdReader for ProcBootIdReader {
     fn read_boot_id(&self) -> Option<String> {
         let text = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
         let trimmed = text.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
     }
 }
 
@@ -376,37 +414,58 @@ impl CgroupPidsReader for SysfsCgroupPidsReader {
             return None;
         }
         let mut path = PathBuf::from("/sys/fs/cgroup");
-        parts.iter().for_each(|p| path.push(p));
+        for part in parts {
+            path.push(part);
+        }
         path.push("cgroup.procs");
         let contents = fs::read_to_string(&path).ok()?;
-        contents
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(|l| l.parse::<i64>().ok())
-            .collect()
+        let mut pids = Vec::new();
+        for line in contents.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let pid = trimmed.parse::<i64>().ok()?;
+            pids.push(pid);
+        }
+        Some(pids)
     }
 }
 
+/// Deterministic systemd transient unit name matching `systemd_transient.systemd_unit_name`.
 pub fn systemd_unit_name(remote_id: &str) -> Result<String, ExecutorError> {
     let trimmed = remote_id.trim();
     if trimmed.is_empty() {
-        return Err(bad_cfg("systemd submission ID must be a non-empty string"));
+        return Err(ExecutorError::InvalidConfig(
+            "systemd submission ID must be a non-empty string".to_string(),
+        ));
     }
-    let normalized = sanitize_slug(trimmed);
+    let mut normalized = String::with_capacity(trimmed.len());
+    let mut prev_dash = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-') {
+            normalized.push(ch);
+            prev_dash = false;
+        } else if !prev_dash {
+            normalized.push('-');
+            prev_dash = true;
+        }
+    }
     let trimmed_norm = normalized.trim_matches(['.', '-']);
-    let end = trimmed_norm
-        .char_indices()
-        .nth(48)
-        .map_or(trimmed_norm.len(), |(i, _)| i);
-    let base = match trimmed_norm[..end].trim_end_matches(['.', '-']) {
-        "" => "workload",
-        s => s,
+    let base = if trimmed_norm.is_empty() {
+        "workload"
+    } else {
+        let cap: String = trimmed_norm.chars().take(48).collect();
+        let stripped = cap.trim_end_matches(['.', '-']);
+        if stripped.is_empty() {
+            "workload"
+        } else {
+            // Re-slice safely up to stripped len
+            &trimmed_norm[..stripped.len()]
+        }
     };
-    Ok(format!(
-        "eyvan-{base}-{}.service",
-        &sha256_hex(remote_id.as_bytes())[..16]
-    ))
+    let digest = &sha256_hex(remote_id.as_bytes())[..16];
+    Ok(format!("eyvan-{base}-{digest}.service"))
 }
 
 /// Encode a value for systemd `EnvironmentFile=` quoting rules.
@@ -436,34 +495,43 @@ pub fn escape_systemd_exec_arg(value: &str) -> String {
 }
 
 fn parse_systemctl_properties(payload: &str) -> BTreeMap<String, String> {
-    payload
-        .lines()
-        .filter_map(|line| line.split_once('='))
-        .map(|(k, v)| (k.to_string(), v.to_string()))
-        .collect()
-}
-
-fn prop_lower(props: &BTreeMap<String, String>, key: &str) -> String {
-    props
-        .get(key)
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default()
+    let mut map = BTreeMap::new();
+    for line in payload.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            map.insert(k.to_string(), v.to_string());
+        }
+    }
+    map
 }
 
 fn is_definitive_unloadable_unit(props: &BTreeMap<String, String>) -> bool {
-    let active = prop_lower(props, "ActiveState");
+    let active = props
+        .get("ActiveState")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
     if matches!(active.as_str(), "failed" | "inactive") {
         return true;
     }
-    active == "active"
-        && prop_lower(props, "SubState") == "exited"
-        && prop_lower(props, "Result") == "success"
-        && matches!(prop_lower(props, "ExecMainCode").as_str(), "1" | "exited")
-        && props
-            .get("ExecMainStatus")
-            .map(String::as_str)
-            .map(str::trim)
-            == Some("0")
+    if active != "active" {
+        return false;
+    }
+    let substate = props
+        .get("SubState")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if substate != "exited" {
+        return false;
+    }
+    let result = props
+        .get("Result")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let code = props
+        .get("ExecMainCode")
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let status = props.get("ExecMainStatus").map(|s| s.trim()).unwrap_or("");
+    result == "success" && matches!(code.as_str(), "1" | "exited") && status == "0"
 }
 
 fn is_systemd_lifecycle_line(line: &str) -> bool {
@@ -474,37 +542,54 @@ fn is_systemd_lifecycle_line(line: &str) -> bool {
     {
         return true;
     }
-    let Some((first, rest)) = line.split_once(' ') else {
-        return false;
-    };
-    (matches!(first, "Started" | "Starting" | "Stopped" | "Stopping")
-        && rest
-            .split_whitespace()
-            .next()
-            .is_some_and(|w| w.ends_with(".service")))
-        || (first.ends_with(".service:")
+    if let Some((first, rest)) = line.split_once(' ') {
+        if matches!(first, "Started" | "Starting" | "Stopped" | "Stopping")
+            && rest
+                .split_whitespace()
+                .next()
+                .is_some_and(|w| w.ends_with(".service"))
+        {
+            return true;
+        }
+        if first.ends_with(".service:")
             && (rest.starts_with("Main process exited")
                 || rest.starts_with("Failed with result")
                 || rest.starts_with("Deactivated")
                 || rest.starts_with("Consumed")
-                || rest.starts_with("Scheduled restart")))
+                || rest.starts_with("Scheduled restart"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn looks_like_exception_line(line: &str) -> bool {
     let Some((prefix, _)) = line.split_once(':') else {
         return false;
     };
+    if prefix.is_empty() {
+        return false;
+    }
     let bytes = prefix.as_bytes();
-    !bytes.is_empty()
-        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
-        && bytes[1..]
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
-        && (prefix.ends_with("Error")
-            || prefix.ends_with("Exception")
-            || prefix.ends_with("Interrupt")
-            || prefix.ends_with("Exit")
-            || prefix.ends_with("Timeout"))
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return false;
+    }
+    if !bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+    {
+        return false;
+    }
+    prefix.ends_with("Error")
+        || prefix.ends_with("Exception")
+        || prefix.ends_with("Interrupt")
+        || prefix.ends_with("Exit")
+        || prefix.ends_with("Timeout")
+}
+
+fn contains_exception_anywhere(line: &str) -> bool {
+    line.contains("Error:") || line.contains("Exception:")
 }
 
 fn extract_failure_excerpt(tail: &str) -> Option<String> {
@@ -513,32 +598,21 @@ fn extract_failure_excerpt(tail: &str) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty() && !is_systemd_lifecycle_line(s))
         .collect();
+    if lines.is_empty() {
+        return None;
+    }
     let chosen = lines
         .iter()
         .rev()
         .find(|l| looks_like_exception_line(l))
-        .or_else(|| {
-            lines
-                .iter()
-                .rev()
-                .find(|l| l.contains("Error:") || l.contains("Exception:"))
-        })
+        .or_else(|| lines.iter().rev().find(|l| contains_exception_anywhere(l)))
         .or_else(|| lines.last())
         .copied()?;
     let truncated: String = chosen.chars().take(FAILURE_EXCERPT_LIMIT).collect();
-    (!truncated.is_empty()).then_some(truncated)
-}
-
-fn map_contains_secret_scaffolding(map: &Map<String, Value>) -> bool {
-    map.iter()
-        .any(|(k, v)| k.starts_with("EYVAN_SECRET_") || value_contains_secret_scaffolding(v))
-}
-
-fn value_contains_secret_scaffolding(value: &Value) -> bool {
-    match value {
-        Value::Object(map) => map_contains_secret_scaffolding(map),
-        Value::Array(arr) => arr.iter().any(value_contains_secret_scaffolding),
-        _ => false,
+    if truncated.is_empty() {
+        None
+    } else {
+        Some(truncated)
     }
 }
 
@@ -548,7 +622,17 @@ fn record_secret_bearing(record: &Map<String, Value>) -> bool {
             return true;
         }
     }
-    map_contains_secret_scaffolding(record)
+    contains_secret_scaffolding(&Value::Object(record.clone()))
+}
+
+fn contains_secret_scaffolding(value: &Value) -> bool {
+    match value {
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| k.starts_with("EYVAN_SECRET_") || contains_secret_scaffolding(v)),
+        Value::Array(arr) => arr.iter().any(contains_secret_scaffolding),
+        _ => false,
+    }
 }
 
 fn secret_safe_message(message: &str, suppress: bool) -> String {
@@ -566,17 +650,6 @@ fn secret_safe_message(message: &str, suppress: bool) -> String {
     OUTPUT_SUPPRESSED.to_string()
 }
 
-fn record_unit_name(record: &Map<String, Value>) -> Option<&str> {
-    record_nonempty_str(record, "unit_name")
-}
-
-fn record_incarnation(record: &Map<String, Value>) -> i64 {
-    record
-        .get("incarnation")
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-}
-
 #[derive(Debug, Clone)]
 pub struct SystemdConfig {
     pub state_dir: PathBuf,
@@ -592,11 +665,19 @@ pub struct SystemdConfig {
 
 #[derive(Clone)]
 pub struct SystemdTransientServiceExecutor {
-    store: DurableStateStore,
+    jobs_dir: PathBuf,
+    workloads_dir: PathBuf,
     env_dir: PathBuf,
     setup_dir: PathBuf,
     notices_dir: PathBuf,
-    cfg: Arc<SystemdConfig>,
+    use_exit_type_cgroup: bool,
+    workload_user: Option<String>,
+    workload_group: Option<String>,
+    workload_directory: Option<PathBuf>,
+    base_environment: BTreeMap<String, String>,
+    callable_shim: Option<PathBuf>,
+    python_bin: Option<String>,
+    local_host_override: Option<String>,
     runner: Arc<dyn SystemdCommandRunner>,
     boot_id_reader: Arc<dyn BootIdReader>,
     cgroup_pids_reader: Arc<dyn CgroupPidsReader>,
@@ -619,37 +700,72 @@ impl SystemdTransientServiceExecutor {
         cgroup_pids_reader: Arc<dyn CgroupPidsReader>,
     ) -> Result<Self, ExecutorError> {
         for (name, val) in &config.base_environment {
-            validate_strict_env_entry(name, val, "systemd base ")?;
+            if !is_valid_shell_identifier(name) {
+                return Err(ExecutorError::InvalidConfig(
+                    "systemd base environment variable names must be valid shell identifiers"
+                        .to_string(),
+                ));
+            }
+            if val.contains('\0') || val.contains('\n') || val.contains('\r') {
+                return Err(ExecutorError::InvalidConfig(format!(
+                    "systemd base environment variable {name:?} must be a NUL- and newline-free string"
+                )));
+            }
         }
         let jobs_dir = config.state_dir.join("jobs");
         let workloads_dir = config.state_dir.join("workloads");
         let env_dir = config.state_dir.join("env");
         let setup_dir = config.state_dir.join("setup");
         let notices_dir = config.state_dir.join("notices");
-        init_private_dirs(
-            &[
-                config.state_dir.as_path(),
-                jobs_dir.as_path(),
-                workloads_dir.as_path(),
-                env_dir.as_path(),
-            ],
-            "systemd dir",
-        )?;
+        for dir in [&config.state_dir, &jobs_dir, &workloads_dir, &env_dir] {
+            create_private_dir_all(dir).map_err(|e| {
+                ExecutorError::Internal(format!("could not create systemd dir: {e}"))
+            })?;
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        }
         Ok(Self {
-            store: DurableStateStore::new(jobs_dir, workloads_dir),
+            jobs_dir,
+            workloads_dir,
             env_dir,
             setup_dir,
             notices_dir,
-            cfg: Arc::new(config),
+            use_exit_type_cgroup: config.use_exit_type_cgroup,
+            workload_user: config.workload_user,
+            workload_group: config.workload_group,
+            workload_directory: config.workload_directory,
+            base_environment: config.base_environment,
+            callable_shim: config.callable_shim,
+            python_bin: config.python_bin,
+            local_host_override: config.local_host_override,
             runner,
             boot_id_reader,
             cgroup_pids_reader,
         })
     }
 
-    #[cfg(test)]
     fn record_path(&self, remote_id: &str) -> PathBuf {
-        self.store.record_path(remote_id)
+        self.jobs_dir
+            .join(format!("{}.json", record_hash_name(remote_id)))
+    }
+
+    fn record_lock_path(&self, remote_id: &str) -> PathBuf {
+        self.jobs_dir
+            .join(format!("{}.lock", record_hash_name(remote_id)))
+    }
+
+    fn retire_stop_lock_path(&self, remote_id: &str) -> PathBuf {
+        self.jobs_dir
+            .join(format!("{}.retire-stop.lock", record_hash_name(remote_id)))
+    }
+
+    fn workload_fence_path(&self, workload_id: &str) -> PathBuf {
+        self.workloads_dir
+            .join(format!("{}.json", record_hash_name(workload_id)))
+    }
+
+    fn workload_fence_lock_path(&self, workload_id: &str) -> PathBuf {
+        self.workloads_dir
+            .join(format!("{}.lock", record_hash_name(workload_id)))
     }
 
     fn env_file_path(&self, remote_id: &str) -> PathBuf {
@@ -657,35 +773,43 @@ impl SystemdTransientServiceExecutor {
             .join(format!("{}.env", record_hash_name(remote_id)))
     }
 
-    fn workload_dir_subdir(&self, subdir: &str, fallback: &Path) -> (PathBuf, u32) {
-        if let Some(ref wd) = self.cfg.workload_directory {
+    fn notice_file_paths(&self, remote_id: &str) -> (PathBuf, PathBuf, u32) {
+        let digest = record_hash_name(remote_id);
+        if let Some(ref wd) = self.workload_directory {
             if wd.is_dir()
                 && !wd
                     .symlink_metadata()
-                    .map_or(true, |m| m.file_type().is_symlink())
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(true)
             {
-                return (wd.join(subdir), 0o644);
+                let dir = wd.join(".eyvan-notices");
+                return (
+                    dir.join(format!("{digest}.reclaim.json")),
+                    dir.join(format!("{digest}.checkpoint.json")),
+                    0o644,
+                );
             }
         }
-        (fallback.to_path_buf(), 0o600)
-    }
-
-    fn notice_file_paths(&self, remote_id: &str) -> (PathBuf, PathBuf, u32) {
-        let digest = record_hash_name(remote_id);
-        let (dir, mode) = self.workload_dir_subdir(".eyvan-notices", &self.notices_dir);
         (
-            dir.join(format!("{digest}.reclaim.json")),
-            dir.join(format!("{digest}.checkpoint.json")),
-            mode,
+            self.notices_dir.join(format!("{digest}.reclaim.json")),
+            self.notices_dir.join(format!("{digest}.checkpoint.json")),
+            0o600,
         )
     }
 
     fn setup_file_path(&self, remote_id: &str) -> (PathBuf, u32) {
-        let (dir, mode) = self.workload_dir_subdir(".eyvan-setup", &self.setup_dir);
-        (
-            dir.join(format!("{}.json", record_hash_name(remote_id))),
-            mode,
-        )
+        let filename = format!("{}.json", record_hash_name(remote_id));
+        if let Some(ref wd) = self.workload_directory {
+            if wd.is_dir()
+                && !wd
+                    .symlink_metadata()
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(true)
+            {
+                return (wd.join(".eyvan-setup").join(filename), 0o644);
+            }
+        }
+        (self.setup_dir.join(filename), 0o600)
     }
 
     fn write_env_file(
@@ -695,7 +819,16 @@ impl SystemdTransientServiceExecutor {
     ) -> Result<(), ExecutorError> {
         let mut lines = String::new();
         for (name, val) in env {
-            validate_strict_env_entry(name, val, "")?;
+            if !is_valid_shell_identifier(name) {
+                return Err(ExecutorError::InvalidConfig(
+                    "environment variable names must be valid shell identifiers".to_string(),
+                ));
+            }
+            if val.contains('\0') || val.contains('\n') || val.contains('\r') {
+                return Err(ExecutorError::InvalidConfig(format!(
+                    "environment variable {name:?} must be a NUL- and newline-free string"
+                )));
+            }
             lines.push_str(name);
             lines.push('=');
             lines.push_str(&encode_systemd_env_value(val));
@@ -709,10 +842,10 @@ impl SystemdTransientServiceExecutor {
         remote_id: &str,
         entrypoint: &str,
     ) -> Result<String, ExecutorError> {
-        const SHELL_CONTROL: &[&str] = &["&", "&&", "|", "|&", ";", ";;", "(", ")"];
         let Some(mut parts) = shlex::split(entrypoint) else {
             return Ok(entrypoint.to_string());
         };
+        const SHELL_CONTROL: &[&str] = &["&", "&&", "|", "|&", ";", ";;", "(", ")"];
         if parts.iter().any(|p| SHELL_CONTROL.contains(&p.as_str())) {
             return Ok(entrypoint.to_string());
         }
@@ -721,11 +854,12 @@ impl SystemdTransientServiceExecutor {
             if part == "--" {
                 break;
             }
-            if (idx >= 2
-                && parts[idx - 1] == "-m"
-                && part == "eyvan.worker.runtime.dependency_entry")
-                || (idx >= 1 && part.ends_with("/dependency_entry.py"))
+            if idx >= 2 && parts[idx - 1] == "-m" && part == "eyvan.worker.runtime.dependency_entry"
             {
+                options_start = Some(idx + 1);
+                break;
+            }
+            if idx >= 1 && part.ends_with("/dependency_entry.py") {
                 options_start = Some(idx + 1);
                 break;
             }
@@ -753,13 +887,11 @@ impl SystemdTransientServiceExecutor {
                 if payload.contains('%') || payload.len() > INLINE_SETUP_LIMIT_BYTES {
                     let (setup_path, mode) = self.setup_file_path(remote_id);
                     atomic_write_bytes(&setup_path, payload.as_bytes(), mode)?;
-                    parts.splice(
-                        start..end,
-                        [
-                            "--setup-file".to_string(),
-                            setup_path.to_string_lossy().into_owned(),
-                        ],
-                    );
+                    let replacement = vec![
+                        "--setup-file".to_string(),
+                        setup_path.to_string_lossy().into_owned(),
+                    ];
+                    parts.splice(start..end, replacement);
                     if let Ok(joined) = shlex::try_join(parts.iter().map(String::as_str)) {
                         return Ok(joined);
                     }
@@ -771,16 +903,11 @@ impl SystemdTransientServiceExecutor {
         Ok(entrypoint.to_string())
     }
 
-    fn run_cmd(&self, args: &[&str]) -> SystemdCommandResult {
-        let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
-        self.runner.run(&owned)
-    }
-
     fn show_unit(
         &self,
         unit_name: &str,
     ) -> (UnitOutcome, Option<BTreeMap<String, String>>, String) {
-        let res = self.run_cmd(&[
+        let args: Vec<String> = [
             "systemctl",
             "show",
             "--no-pager",
@@ -793,37 +920,65 @@ impl SystemdTransientServiceExecutor {
             "--property=ControlGroup",
             "--property=MainPID",
             unit_name,
-        ]);
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let res = self.runner.run(&args);
         let props = parse_systemctl_properties(&res.stdout);
         let detail = redact_secret_material(res.stderr.trim());
-        let msg = |def: &str| {
-            if detail.is_empty() {
-                def.to_string()
-            } else {
-                detail.clone()
-            }
-        };
         if props.get("LoadState").map(String::as_str) == Some("not-found") || res.returncode == 4 {
-            return (UnitOutcome::Missing, None, msg("systemd unit is absent"));
+            return (
+                UnitOutcome::Missing,
+                None,
+                if detail.is_empty() {
+                    "systemd unit is absent".to_string()
+                } else {
+                    detail
+                },
+            );
         }
-        if res.returncode != 0
-            || (props.get("LoadState").map(String::as_str) != Some("loaded")
-                && !is_definitive_unloadable_unit(&props))
-        {
+        if res.returncode != 0 {
             return (
                 UnitOutcome::Unavailable,
                 None,
-                msg("systemctl show did not return a loaded unit"),
+                if detail.is_empty() {
+                    "systemctl show did not return a loaded unit".to_string()
+                } else {
+                    detail
+                },
+            );
+        }
+        if props.get("LoadState").map(String::as_str) != Some("loaded") {
+            if is_definitive_unloadable_unit(&props) {
+                return (UnitOutcome::Present, Some(props), detail);
+            }
+            return (
+                UnitOutcome::Unavailable,
+                None,
+                if detail.is_empty() {
+                    "systemctl show did not return a loaded unit".to_string()
+                } else {
+                    detail
+                },
             );
         }
         (UnitOutcome::Present, Some(props), detail)
     }
 
     fn read_failure_journal(&self, unit_name: &str) -> Option<String> {
-        let unit = format!("--unit={unit_name}");
-        let lines = format!("--lines={FAILURE_JOURNAL_LINES}");
-        let res = self.run_cmd(&["journalctl", "--no-pager", "--output=cat", &unit, &lines]);
-        (res.returncode == 0).then(|| redact_secret_material(&res.stdout))
+        let args = vec![
+            "journalctl".to_string(),
+            "--no-pager".to_string(),
+            "--output=cat".to_string(),
+            format!("--unit={unit_name}"),
+            format!("--lines={FAILURE_JOURNAL_LINES}"),
+        ];
+        let res = self.runner.run(&args);
+        if res.returncode != 0 {
+            return None;
+        }
+        Some(redact_secret_material(&res.stdout))
     }
 
     fn status_from_properties(
@@ -831,100 +986,141 @@ impl SystemdTransientServiceExecutor {
         record: &Map<String, Value>,
         props: &BTreeMap<String, String>,
     ) -> (ExecutionWorkloadStatus, String) {
-        let active = prop_lower(props, "ActiveState");
-        let substate = prop_lower(props, "SubState");
-        let result = prop_lower(props, "Result");
-        let main_status = props.get("ExecMainStatus").map_or("", |s| s.trim());
-        let stop_req = record_bool(record, "stop_requested");
-        let reclaim = record_bool(record, "reclaim_notified");
-        let exit_cg = record_bool(record, "exit_type_cgroup");
+        let active = props
+            .get("ActiveState")
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let substate = props
+            .get("SubState")
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let result = props
+            .get("Result")
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let main_status = props.get("ExecMainStatus").map(|s| s.trim()).unwrap_or("");
+        let stop_requested = record
+            .get("stop_requested")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let reclaim_notified = record
+            .get("reclaim_notified")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let exit_type_cgroup = record
+            .get("exit_type_cgroup")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         match active.as_str() {
             "activating" => (
                 ExecutionWorkloadStatus::Pending,
-                "systemd service is starting".into(),
+                "systemd service is starting".to_string(),
             ),
             "active" | "reloading" => {
-                if substate != "exited" {
-                    return (
-                        ExecutionWorkloadStatus::Running,
-                        "systemd service is running".into(),
-                    );
-                }
-                if !exit_cg {
-                    let cg = props.get("ControlGroup").map_or("", String::as_str);
-                    if !cg.is_empty() {
-                        match self.cgroup_pids_reader.read_cgroup_pids(cg) {
-                            Some(pids) if !pids.is_empty() => {
-                                return (
-                                    ExecutionWorkloadStatus::Running,
-                                    "systemd service still has workload cgroup processes".into(),
-                                )
-                            }
-                            Some(_) => {}
-                            None => {
-                                return (
-                                    ExecutionWorkloadStatus::Indeterminate,
-                                    RECOVERABLE_CGROUP_INDETERMINATE.into(),
-                                )
+                if substate == "exited" {
+                    if !exit_type_cgroup {
+                        let control_group =
+                            props.get("ControlGroup").map(String::as_str).unwrap_or("");
+                        if !control_group.is_empty() {
+                            match self.cgroup_pids_reader.read_cgroup_pids(control_group) {
+                                Some(pids) if !pids.is_empty() => {
+                                    return (
+                                        ExecutionWorkloadStatus::Running,
+                                        "systemd service still has workload cgroup processes"
+                                            .to_string(),
+                                    );
+                                }
+                                Some(_) => {}
+                                None => {
+                                    return (
+                                        ExecutionWorkloadStatus::Indeterminate,
+                                        RECOVERABLE_CGROUP_INDETERMINATE.to_string(),
+                                    );
+                                }
                             }
                         }
                     }
-                }
-                if reclaim {
-                    (
-                        ExecutionWorkloadStatus::Stopped,
-                        "systemd service exited after graceful reclaim notice".into(),
-                    )
-                } else {
-                    (
+                    if reclaim_notified {
+                        return (
+                            ExecutionWorkloadStatus::Stopped,
+                            "systemd service exited after graceful reclaim notice".to_string(),
+                        );
+                    }
+                    return (
                         ExecutionWorkloadStatus::Succeeded,
-                        "systemd service completed successfully".into(),
-                    )
+                        "systemd service completed successfully".to_string(),
+                    );
                 }
+                (
+                    ExecutionWorkloadStatus::Running,
+                    "systemd service is running".to_string(),
+                )
             }
             "deactivating" => (
                 ExecutionWorkloadStatus::Running,
-                "systemd service is stopping".into(),
+                "systemd service is stopping".to_string(),
             ),
-            "inactive" | "failed" => {
-                if stop_req {
+            "inactive" => {
+                if stop_requested {
                     return (
                         ExecutionWorkloadStatus::Stopped,
-                        "systemd service stopped by Eyvan".into(),
+                        "systemd service stopped by Eyvan".to_string(),
                     );
                 }
                 if main_status == CROSS_REGION_TRANSFER_BANNED_EXIT_CODE.to_string() {
                     return self.cross_region_banned(record);
                 }
-                if reclaim {
+                if reclaim_notified {
                     return (
                         ExecutionWorkloadStatus::Stopped,
-                        "systemd service exited after graceful reclaim notice".into(),
+                        "systemd service exited after graceful reclaim notice".to_string(),
                     );
                 }
-                if active == "inactive"
-                    && matches!(result.as_str(), "" | "success")
-                    && matches!(main_status, "" | "0")
-                {
+                if matches!(result.as_str(), "" | "success") && matches!(main_status, "" | "0") {
                     return self.failed_with_excerpt(
                         record,
                         "systemd service became inactive before Eyvan observed completion",
                     );
                 }
-                let verb = if active == "inactive" {
-                    "exited"
-                } else {
-                    "failed"
-                };
-                let label = if result.is_empty() {
-                    "unknown"
-                } else {
-                    &result
-                };
                 self.failed_with_excerpt(
                     record,
-                    &format!("systemd service {verb} with result {label}"),
+                    &format!(
+                        "systemd service exited with result {}",
+                        if result.is_empty() {
+                            "unknown"
+                        } else {
+                            &result
+                        }
+                    ),
+                )
+            }
+            "failed" => {
+                if stop_requested {
+                    return (
+                        ExecutionWorkloadStatus::Stopped,
+                        "systemd service stopped by Eyvan".to_string(),
+                    );
+                }
+                if main_status == CROSS_REGION_TRANSFER_BANNED_EXIT_CODE.to_string() {
+                    return self.cross_region_banned(record);
+                }
+                if reclaim_notified {
+                    return (
+                        ExecutionWorkloadStatus::Stopped,
+                        "systemd service exited after graceful reclaim notice".to_string(),
+                    );
+                }
+                self.failed_with_excerpt(
+                    record,
+                    &format!(
+                        "systemd service failed with result {}",
+                        if result.is_empty() {
+                            "unknown"
+                        } else {
+                            &result
+                        }
+                    ),
                 )
             }
             other => (
@@ -944,10 +1140,15 @@ impl SystemdTransientServiceExecutor {
         if record_secret_bearing(record) {
             return (
                 ExecutionWorkloadStatus::Failed,
-                format!("{CROSS_REGION_TRANSFER_BANNED_REASON}: workload exited with code {CROSS_REGION_TRANSFER_BANNED_EXIT_CODE} (details redacted because secret mounts are active)"),
+                format!(
+                    "{CROSS_REGION_TRANSFER_BANNED_REASON}: workload exited with code {CROSS_REGION_TRANSFER_BANNED_EXIT_CODE} (details redacted because secret mounts are active)"
+                ),
             );
         }
-        let tail = record_unit_name(record).and_then(|u| self.read_failure_journal(u));
+        let tail = record
+            .get("unit_name")
+            .and_then(Value::as_str)
+            .and_then(|u| self.read_failure_journal(u));
         (
             ExecutionWorkloadStatus::Failed,
             format_cross_region_ban_message(tail.as_deref()),
@@ -957,33 +1158,51 @@ impl SystemdTransientServiceExecutor {
     fn failed_with_excerpt(
         &self,
         record: &Map<String, Value>,
-        base: &str,
+        base_message: &str,
     ) -> (ExecutionWorkloadStatus, String) {
-        let ex = record_unit_name(record)
+        let excerpt = record
+            .get("unit_name")
+            .and_then(Value::as_str)
             .and_then(|u| self.read_failure_journal(u))
-            .and_then(|t| extract_failure_excerpt(&t));
-        let msg = match ex {
-            Some(ex) => format!("{base}; worker output ended with: {ex}"),
-            None => base.to_string(),
-        };
-        (ExecutionWorkloadStatus::Failed, msg)
+            .and_then(|tail| extract_failure_excerpt(&tail));
+        match excerpt {
+            Some(ex) => (
+                ExecutionWorkloadStatus::Failed,
+                format!("{base_message}; worker output ended with: {ex}"),
+            ),
+            None => (ExecutionWorkloadStatus::Failed, base_message.to_string()),
+        }
     }
 
     fn cleanup_terminal_files(&self, remote_id: &str, record: &mut Map<String, Value>) {
-        let status = record_status(record);
+        let status = record
+            .get("status")
+            .and_then(Value::as_str)
+            .and_then(ExecutionWorkloadStatus::from_wire_str);
         if status.is_some_and(ExecutionWorkloadStatus::is_terminal) {
             let _ = fs::remove_file(self.env_file_path(remote_id));
-            let _ = fs::remove_file(self.setup_file_path(remote_id).0);
-            record.insert("environment_collected".into(), Value::Bool(true));
+            let (setup_path, _) = self.setup_file_path(remote_id);
+            let _ = fs::remove_file(setup_path);
+            record.insert("environment_collected".to_string(), Value::Bool(true));
         }
         if status.is_some_and(ExecutionWorkloadStatus::is_collectable)
-            && !record_bool(record, "unit_collected")
+            && record.get("unit_collected").and_then(Value::as_bool) != Some(true)
         {
-            if let Some(unit) = record_unit_name(record).map(str::to_string) {
-                let stop = self.run_cmd(&["systemctl", "stop", "--no-pager", &unit]);
-                let reset = self.run_cmd(&["systemctl", "reset-failed", "--no-pager", &unit]);
+            if let Some(unit) = record.get("unit_name").and_then(Value::as_str) {
+                let stop = self.runner.run(&[
+                    "systemctl".into(),
+                    "stop".into(),
+                    "--no-pager".into(),
+                    unit.into(),
+                ]);
+                let reset = self.runner.run(&[
+                    "systemctl".into(),
+                    "reset-failed".into(),
+                    "--no-pager".into(),
+                    unit.into(),
+                ]);
                 if matches!(stop.returncode, 0 | 4) && matches!(reset.returncode, 0 | 4) {
-                    record.insert("unit_collected".into(), Value::Bool(true));
+                    record.insert("unit_collected".to_string(), Value::Bool(true));
                     record.remove("unit_collection_error");
                 }
             }
@@ -995,120 +1214,124 @@ impl SystemdTransientServiceExecutor {
         status: ExecutionWorkloadStatus,
         message: String,
     ) {
-        let prev = record_status(record);
-        let now = utcnow_iso();
-        record.insert("status".into(), Value::String(status.as_str().into()));
-        record.insert("message".into(), Value::String(message));
+        let prev = record
+            .get("status")
+            .and_then(Value::as_str)
+            .and_then(ExecutionWorkloadStatus::from_wire_str);
+        record.insert(
+            "status".to_string(),
+            Value::String(status.as_str().to_string()),
+        );
+        record.insert("message".to_string(), Value::String(message));
         if status != ExecutionWorkloadStatus::Indeterminate {
             record.remove(UNRECOVERABLE_INDETERMINATE_FIELD);
         }
         if status == ExecutionWorkloadStatus::Running
             && record.get("started_at").is_none_or(Value::is_null)
         {
-            record.insert("started_at".into(), Value::String(now.clone()));
+            record.insert("started_at".to_string(), Value::String(utcnow_iso()));
         }
         if status.is_final() && !prev.is_some_and(ExecutionWorkloadStatus::is_final) {
-            record.insert("finished_at".into(), Value::String(now.clone()));
+            record.insert("finished_at".to_string(), Value::String(utcnow_iso()));
         }
-        record.insert("updated_at".into(), Value::String(now));
-    }
-
-    fn commit_status(
-        &self,
-        remote_id: &str,
-        record: &mut Map<String, Value>,
-        status: ExecutionWorkloadStatus,
-        msg: String,
-        flags: u8,
-    ) -> Result<ExecutionWorkloadObservation, ExecutorError> {
-        Self::set_status(record, status, msg.clone());
-        if flags & 1 != 0 {
-            record.insert(UNRECOVERABLE_INDETERMINATE_FIELD.into(), Value::Bool(true));
-        }
-        if flags & 2 != 0 {
-            self.cleanup_terminal_files(remote_id, record);
-        }
-        atomic_write_json(&self.store.record_path(remote_id), record, 0o600)?;
-        Ok(ExecutionWorkloadObservation {
-            remote_id: remote_id.to_string(),
-            status,
-            message: msg,
-        })
+        record.insert("updated_at".to_string(), Value::String(utcnow_iso()));
     }
 
     fn stop_locked(&self, remote_id: &str, context: &MutationModel) -> Result<(), ExecutorError> {
-        let record_path = self.store.record_path(remote_id);
+        let record_path = self.record_path(remote_id);
         let unit_name = {
-            let _lock = FileLock::acquire_exclusive(&self.store.record_lock_path(remote_id))?;
+            let _lock = FileLock::acquire_exclusive(&self.record_lock_path(remote_id))?;
             let Some(mut record) = load_json_object(&record_path)? else {
                 return Ok(());
             };
             validate_record_fence(remote_id, &record, context, "systemd execution")?;
-            if record_status(&record).is_some_and(ExecutionWorkloadStatus::is_terminal) {
+            let status = record
+                .get("status")
+                .and_then(Value::as_str)
+                .and_then(ExecutionWorkloadStatus::from_wire_str)
+                .unwrap_or(ExecutionWorkloadStatus::Indeterminate);
+            if status.is_terminal() {
                 self.cleanup_terminal_files(remote_id, &mut record);
                 atomic_write_json(&record_path, &record, 0o600)?;
                 return Ok(());
             }
-            let Some(unit) = record_unit_name(&record).map(str::to_string) else {
-                self.commit_status(
-                    remote_id,
+            let Some(unit) = record
+                .get("unit_name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                Self::set_status(
                     &mut record,
                     ExecutionWorkloadStatus::Indeterminate,
-                    "systemd execution record has no unit name".into(),
-                    1,
-                )?;
-                return Err(internal(format!(
+                    "systemd execution record has no unit name".to_string(),
+                );
+                record.insert(
+                    UNRECOVERABLE_INDETERMINATE_FIELD.to_string(),
+                    Value::Bool(true),
+                );
+                atomic_write_json(&record_path, &record, 0o600)?;
+                return Err(ExecutorError::Internal(format!(
                     "cannot safely stop ambiguous systemd execution {remote_id:?}"
                 )));
             };
-            record.extend([
-                ("stop_requested".into(), Value::Bool(true)),
-                (
-                    "message".into(),
-                    Value::String("systemd stop requested by Eyvan".into()),
-                ),
-                ("updated_at".into(), Value::String(utcnow_iso())),
-            ]);
+            record.insert("stop_requested".to_string(), Value::Bool(true));
+            record.insert(
+                "message".to_string(),
+                Value::String("systemd stop requested by Eyvan".to_string()),
+            );
+            record.insert("updated_at".to_string(), Value::String(utcnow_iso()));
             atomic_write_json(&record_path, &record, 0o600)?;
             unit
         };
 
-        let res = self.run_cmd(&["systemctl", "stop", "--no-pager", &unit_name]);
+        let res = self.runner.run(&[
+            "systemctl".into(),
+            "stop".into(),
+            "--no-pager".into(),
+            unit_name.clone(),
+        ]);
+
+        // Clear any stale unrecoverable flag before re-deriving post-stop status.
         {
-            let _lock = FileLock::acquire_exclusive(&self.store.record_lock_path(remote_id))?;
-            if let Some(mut cur) = load_json_object(&record_path)? {
-                if record_status(&cur) == Some(ExecutionWorkloadStatus::Indeterminate) {
-                    cur.remove(UNRECOVERABLE_INDETERMINATE_FIELD);
-                    atomic_write_json(&record_path, &cur, 0o600)?;
+            let _lock = FileLock::acquire_exclusive(&self.record_lock_path(remote_id))?;
+            if let Some(mut current) = load_json_object(&record_path)? {
+                if current.get("status").and_then(Value::as_str)
+                    == Some(ExecutionWorkloadStatus::Indeterminate.as_str())
+                {
+                    current.remove(UNRECOVERABLE_INDETERMINATE_FIELD);
+                    atomic_write_json(&record_path, &current, 0o600)?;
                 }
             }
         }
+
         let observed = self.status(remote_id)?;
-        let runtime_gone = self.show_unit(&unit_name).0 == UnitOutcome::Missing;
+        let (outcome, _, _) = self.show_unit(&unit_name);
+        let runtime_gone = outcome == UnitOutcome::Missing;
         if res.returncode == 0
             && runtime_gone
             && observed.status == ExecutionWorkloadStatus::Indeterminate
         {
-            let _lock = FileLock::acquire_exclusive(&self.store.record_lock_path(remote_id))?;
-            if let Some(mut cur) = load_json_object(&record_path)? {
-                validate_record_fence(remote_id, &cur, context, "systemd execution")?;
-                self.commit_status(
-                    remote_id,
-                    &mut cur,
+            let _lock = FileLock::acquire_exclusive(&self.record_lock_path(remote_id))?;
+            if let Some(mut current) = load_json_object(&record_path)? {
+                validate_record_fence(remote_id, &current, context, "systemd execution")?;
+                Self::set_status(
+                    &mut current,
                     ExecutionWorkloadStatus::Stopped,
-                    "systemd stop completed before collection".into(),
-                    2,
-                )?;
+                    "systemd stop completed before collection".to_string(),
+                );
+                self.cleanup_terminal_files(remote_id, &mut current);
+                atomic_write_json(&record_path, &current, 0o600)?;
             }
             return Ok(());
         }
         if observed.status == ExecutionWorkloadStatus::Indeterminate && !runtime_gone {
-            return Err(internal(format!(
+            return Err(ExecutorError::Internal(format!(
                 "cannot safely verify that systemd execution {remote_id:?} stopped"
             )));
         }
         if res.returncode != 0 && !observed.status.is_terminal() && !runtime_gone {
-            return Err(internal(format!(
+            return Err(ExecutorError::Internal(format!(
                 "systemctl stop failed for {remote_id:?}: {}",
                 redact_secret_material(res.stderr.trim())
             )));
@@ -1116,77 +1339,96 @@ impl SystemdTransientServiceExecutor {
         Ok(())
     }
 
-    fn retire_init(
-        &self,
-        remote_id: &str,
-        context: &MutationModel,
-    ) -> Result<Option<i64>, ExecutorError> {
-        let record_path = self.store.record_path(remote_id);
-        let _lock = FileLock::acquire_exclusive(&self.store.record_lock_path(remote_id))?;
-        let Some(mut record) = load_json_object(&record_path)? else {
-            return Ok(None);
-        };
-        validate_record_fence(remote_id, &record, context, "systemd execution")?;
-        let inc = record_incarnation(&record);
-        let mut retire_keys = record
-            .get("retire_keys")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default();
-        if retire_keys
-            .get(&context.idempotency_key)
-            .and_then(Value::as_i64)
-            .is_some_and(|b| b != inc)
-        {
-            return Ok(None);
-        }
-        retire_keys.insert(context.idempotency_key.clone(), Value::Number(inc.into()));
-        record.insert("retire_keys".into(), Value::Object(retire_keys));
-        atomic_write_json(&record_path, &record, 0o600)?;
-        Ok(Some(inc))
-    }
-
-    fn retire_poll_once(
-        &self,
-        remote_id: &str,
-        context: &MutationModel,
-        incarnation: i64,
-    ) -> Result<bool, ExecutorError> {
-        let record_path = self.store.record_path(remote_id);
-        if self.status(remote_id)?.status.is_terminal() {
-            let _lock = FileLock::acquire_exclusive(&self.store.record_lock_path(remote_id))?;
-            if let Some(mut record) = load_json_object(&record_path)? {
-                validate_record_fence(remote_id, &record, context, "systemd execution")?;
-                if record_incarnation(&record) != incarnation {
-                    return Ok(true);
+    fn retire_sync(&self, remote_id: &str, context: &MutationModel) -> Result<(), ExecutorError> {
+        let record_path = self.record_path(remote_id);
+        let incarnation: i64 = {
+            let _lock = FileLock::acquire_exclusive(&self.record_lock_path(remote_id))?;
+            let Some(mut record) = load_json_object(&record_path)? else {
+                return Ok(());
+            };
+            validate_record_fence(remote_id, &record, context, "systemd execution")?;
+            let inc = record
+                .get("incarnation")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let mut retire_keys = record
+                .get("retire_keys")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(bound_inc) = retire_keys
+                .get(&context.idempotency_key)
+                .and_then(Value::as_i64)
+            {
+                if bound_inc != inc {
+                    return Ok(());
                 }
-                self.cleanup_terminal_files(remote_id, &mut record);
-                record.insert("retired".into(), Value::Bool(true));
-                atomic_write_json(&record_path, &record, 0o600)?;
             }
-            return Ok(true);
-        }
-        let _retire_lock =
-            FileLock::acquire_exclusive(&self.store.retire_stop_lock_path(remote_id))?;
-        let _ = self.stop_locked(remote_id, context);
-        Ok(false)
-    }
+            retire_keys.insert(context.idempotency_key.clone(), Value::Number(inc.into()));
+            record.insert("retire_keys".to_string(), Value::Object(retire_keys));
+            atomic_write_json(&record_path, &record, 0o600)?;
+            inc
+        };
 
-    fn retire_mark_timed_out(
-        &self,
-        remote_id: &str,
-        incarnation: i64,
-    ) -> Result<(), ExecutorError> {
-        let record_path = self.store.record_path(remote_id);
-        let _lock = FileLock::acquire_exclusive(&self.store.record_lock_path(remote_id))?;
+        let timeout_s = std::env::var("EYVAN_SUPERSEDE_WAIT_TIMEOUT_S")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(300.0)
+            .max(0.1);
+        let poll_s = std::env::var("EYVAN_SUPERSEDE_POLL_S")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.1)
+            .max(0.01);
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout_s);
+
+        loop {
+            let obs = self.status(remote_id)?;
+            if obs.status.is_terminal() {
+                let _lock = FileLock::acquire_exclusive(&self.record_lock_path(remote_id))?;
+                if let Some(mut record) = load_json_object(&record_path)? {
+                    validate_record_fence(remote_id, &record, context, "systemd execution")?;
+                    if record
+                        .get("incarnation")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0)
+                        != incarnation
+                    {
+                        return Ok(());
+                    }
+                    self.cleanup_terminal_files(remote_id, &mut record);
+                    record.insert("retired".to_string(), Value::Bool(true));
+                    atomic_write_json(&record_path, &record, 0o600)?;
+                }
+                return Ok(());
+            }
+            {
+                let _retire_lock =
+                    FileLock::acquire_exclusive(&self.retire_stop_lock_path(remote_id))?;
+                let _ = self.stop_locked(remote_id, context);
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs_f64(poll_s));
+        }
+
+        let _lock = FileLock::acquire_exclusive(&self.record_lock_path(remote_id))?;
         if let Some(mut record) = load_json_object(&record_path)? {
-            if record_incarnation(&record) != incarnation {
+            if record
+                .get("incarnation")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                != incarnation
+            {
                 return Ok(());
             }
             Self::set_status(
                 &mut record,
                 ExecutionWorkloadStatus::Indeterminate,
-                "systemd retirement timed out; workload ownership is ambiguous".into(),
+                "systemd retirement timed out; workload ownership is ambiguous".to_string(),
             );
             atomic_write_json(&record_path, &record, 0o600)?;
         }
@@ -1195,120 +1437,85 @@ impl SystemdTransientServiceExecutor {
         )))
     }
 
-    fn retire_sync(&self, remote_id: &str, context: &MutationModel) -> Result<(), ExecutorError> {
-        let Some(inc) = self.retire_init(remote_id, context)? else {
-            return Ok(());
-        };
-        let (timeout_s, poll_s) = supersede_timing();
-        let deadline = Instant::now() + Duration::from_secs_f64(timeout_s);
-        loop {
-            if self.retire_poll_once(remote_id, context, inc)? {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_secs_f64(poll_s));
-        }
-        self.retire_mark_timed_out(remote_id, inc)
-    }
-
-    async fn retire_async(
-        &self,
-        remote_id: String,
-        context: MutationModel,
-    ) -> Result<(), ExecutorError> {
-        let this = self.clone();
-        let rid = remote_id.clone();
-        let ctx = context.clone();
-        let Some(inc) =
-            spawn_exec("systemd retire init", move || this.retire_init(&rid, &ctx)).await?
-        else {
-            return Ok(());
-        };
-        let (timeout_s, poll_s) = supersede_timing();
-        let deadline = Instant::now() + Duration::from_secs_f64(timeout_s);
-        loop {
-            let this = self.clone();
-            let rid = remote_id.clone();
-            let ctx = context.clone();
-            if spawn_exec("systemd retire step", move || {
-                this.retire_poll_once(&rid, &ctx, inc)
-            })
-            .await?
-            {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                break;
-            }
-            tokio::time::sleep(Duration::from_secs_f64(poll_s)).await;
-        }
-        let this = self.clone();
-        spawn_exec("systemd retire finalize", move || {
-            this.retire_mark_timed_out(&remote_id, inc)
-        })
-        .await
-    }
-
-    fn claim_logical_workload_sync(
-        &self,
-        workload_id: &str,
-        remote_id: &str,
-        context: &MutationModel,
-    ) -> Result<(), ExecutorError> {
-        let FenceInspection::Claim { predecessor } =
-            self.store
-                .inspect_workload_fence(workload_id, remote_id, context)?
-        else {
-            return Ok(());
-        };
-        if let Some(ref pred) = predecessor {
-            self.retire_sync(
-                &pred.remote_id,
-                &pred.supersede_context(workload_id, context.generation),
-            )?;
-        }
-        self.store
-            .write_workload_fence(workload_id, remote_id, context, predecessor)
-    }
-
     fn submit_sync(
         &self,
         spec: Map<String, Value>,
         context: MutationModel,
     ) -> Result<String, ExecutorError> {
-        let parsed = parse_submission_spec(&spec, &context, "native-systemd", true)?;
-        let secret_bearing = parsed
-            .environment
-            .keys()
-            .any(|k| k.starts_with("EYVAN_SECRET_"));
-        let durable_env: BTreeMap<&String, &String> = parsed
-            .environment
+        let entrypoint = spec
+            .get("entrypoint")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                ExecutorError::InvalidConfig(
+                    "native-systemd workloads require a non-empty entrypoint".to_string(),
+                )
+            })?
+            .to_string();
+        validate_gang(&spec, "native-systemd")?;
+        let spec_env = extract_spec_environment(&spec, "native-systemd", true)?;
+        let secret_bearing = spec_env.keys().any(|k| k.starts_with("EYVAN_SECRET_"));
+        let durable_env: BTreeMap<String, String> = spec_env
             .iter()
             .filter(|(k, _)| !k.starts_with("EYVAN_SECRET_"))
+            .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        let remote_id = parsed.remote_id;
-        let record_path = self.store.record_path(&remote_id);
 
-        if let Some(existing) = self.store.read_record_locked(&remote_id)? {
-            validate_record_fence(&remote_id, &existing, &context, "systemd execution")?;
-            if existing.get("retired").and_then(Value::as_bool) != Some(true) {
-                return Ok(remote_id);
+        let remote_id = match spec.get("submission_id") {
+            None | Some(Value::Null) => context.idempotency_key.trim().to_string(),
+            Some(Value::String(s)) => s.trim().to_string(),
+            Some(_) => {
+                return Err(ExecutorError::InvalidConfig(
+                    "native-systemd submission ID must be a string".to_string(),
+                ));
+            }
+        };
+        if remote_id.is_empty() {
+            return Err(ExecutorError::InvalidConfig(
+                "native-systemd submission ID must be non-empty".to_string(),
+            ));
+        }
+
+        let metadata = match spec.get("metadata") {
+            None | Some(Value::Null) => Map::new(),
+            Some(Value::Object(m)) => m.clone(),
+            Some(_) => {
+                return Err(ExecutorError::InvalidConfig(
+                    "native-systemd workload metadata must be a mapping".to_string(),
+                ));
+            }
+        };
+        let workload_id = match metadata.get("eyvan_workload_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.clone()),
+            Some(_) => {
+                return Err(ExecutorError::InvalidConfig(
+                    "native-systemd eyvan_workload_id must be a non-empty string".to_string(),
+                ));
+            }
+        };
+
+        let record_path = self.record_path(&remote_id);
+        {
+            let _lock = FileLock::acquire_exclusive(&self.record_lock_path(&remote_id))?;
+            if let Some(existing) = load_json_object(&record_path)? {
+                validate_record_fence(&remote_id, &existing, &context, "systemd execution")?;
+                if existing.get("retired").and_then(Value::as_bool) != Some(true) {
+                    return Ok(remote_id);
+                }
             }
         }
 
-        let _wl_lock = if let Some(ref wid) = parsed.workload_id {
-            let lock = FileLock::acquire_exclusive(&self.store.workload_fence_lock_path(wid))?;
+        let _wl_lock = if let Some(ref wid) = workload_id {
+            let lock = FileLock::acquire_exclusive(&self.workload_fence_lock_path(wid))?;
             self.claim_logical_workload_sync(wid, &remote_id, &context)?;
             Some(lock)
         } else {
             None
         };
 
-        let _retire_lock =
-            FileLock::acquire_exclusive(&self.store.retire_stop_lock_path(&remote_id))?;
-        let _rec_lock = FileLock::acquire_exclusive(&self.store.record_lock_path(&remote_id))?;
+        let _retire_lock = FileLock::acquire_exclusive(&self.retire_stop_lock_path(&remote_id))?;
+        let _rec_lock = FileLock::acquire_exclusive(&self.record_lock_path(&remote_id))?;
 
         let existing = load_json_object(&record_path)?;
         if let Some(ref ex) = existing {
@@ -1318,7 +1525,10 @@ impl SystemdTransientServiceExecutor {
             }
         }
 
-        let next_incarnation = existing.as_ref().map_or(0, |e| record_incarnation(e) + 1);
+        let next_incarnation = existing
+            .as_ref()
+            .map(|e| e.get("incarnation").and_then(Value::as_i64).unwrap_or(0) + 1)
+            .unwrap_or(0);
         let mut retire_keys = Map::new();
         if let Some(old_keys) = existing
             .as_ref()
@@ -1327,11 +1537,10 @@ impl SystemdTransientServiceExecutor {
         {
             for (k, v) in old_keys {
                 if k != &context.idempotency_key {
-                    if let Some(inc) = v
-                        .as_i64()
-                        .filter(|&i| i > next_incarnation - RETIRE_KEY_INCARNATION_WINDOW)
-                    {
-                        retire_keys.insert(k.clone(), Value::Number(inc.into()));
+                    if let Some(inc) = v.as_i64() {
+                        if inc > next_incarnation - RETIRE_KEY_INCARNATION_WINDOW {
+                            retire_keys.insert(k.clone(), Value::Number(inc.into()));
+                        }
                     }
                 }
             }
@@ -1340,35 +1549,70 @@ impl SystemdTransientServiceExecutor {
         let unit_name = systemd_unit_name(&remote_id)?;
         let boot_id = self.boot_id_reader.read_boot_id();
         let now = utcnow_iso();
-        let mut record = json_object(json!({
-            "remote_id": remote_id,
-            "unit_name": unit_name,
-            "status": ExecutionWorkloadStatus::Pending.as_str(),
-            "message": "waiting for systemd transient service",
-            "generation": context.generation,
-            "fencing_token": context.fencing_token,
-            "idempotency_key": context.idempotency_key,
-            "incarnation": next_incarnation,
-            "retire_keys": retire_keys,
-            "entrypoint": parsed.entrypoint,
-            "environment": durable_env,
-            "metadata": parsed.metadata,
-            "secret_bearing": secret_bearing,
-            "exit_type_cgroup": self.cfg.use_exit_type_cgroup,
-            "boot_id": boot_id,
-            "stop_requested": false,
-            "reclaim_notified": false,
-            "created_at": now,
-            "updated_at": now,
-            "started_at": Value::Null,
-            "finished_at": Value::Null,
-        }));
+
+        let mut record = Map::new();
+        record.insert("remote_id".to_string(), Value::String(remote_id.clone()));
+        record.insert("unit_name".to_string(), Value::String(unit_name.clone()));
+        record.insert(
+            "status".to_string(),
+            Value::String(ExecutionWorkloadStatus::Pending.as_str().to_string()),
+        );
+        record.insert(
+            "message".to_string(),
+            Value::String("waiting for systemd transient service".to_string()),
+        );
+        record.insert(
+            "generation".to_string(),
+            Value::Number(context.generation.into()),
+        );
+        record.insert(
+            "fencing_token".to_string(),
+            Value::String(context.fencing_token.clone()),
+        );
+        record.insert(
+            "idempotency_key".to_string(),
+            Value::String(context.idempotency_key.clone()),
+        );
+        record.insert(
+            "incarnation".to_string(),
+            Value::Number(next_incarnation.into()),
+        );
+        record.insert("retire_keys".to_string(), Value::Object(retire_keys));
+        record.insert("entrypoint".to_string(), Value::String(entrypoint.clone()));
+        record.insert(
+            "environment".to_string(),
+            Value::Object(
+                durable_env
+                    .iter()
+                    .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                    .collect(),
+            ),
+        );
+        record.insert("metadata".to_string(), Value::Object(metadata));
+        record.insert("secret_bearing".to_string(), Value::Bool(secret_bearing));
+        record.insert(
+            "exit_type_cgroup".to_string(),
+            Value::Bool(self.use_exit_type_cgroup),
+        );
+        record.insert(
+            "boot_id".to_string(),
+            boot_id.map(Value::String).unwrap_or(Value::Null),
+        );
+        record.insert("stop_requested".to_string(), Value::Bool(false));
+        record.insert("reclaim_notified".to_string(), Value::Bool(false));
+        record.insert("created_at".to_string(), Value::String(now.clone()));
+        record.insert("updated_at".to_string(), Value::String(now));
+        record.insert("started_at".to_string(), Value::Null);
+        record.insert("finished_at".to_string(), Value::Null);
         atomic_write_json(&record_path, &record, 0o600)?;
 
-        // Ephemeral 0600 EnvironmentFile carries EYVAN_SECRET_* for the running
-        // service and is deleted on Running/terminal cleanup; durable record holds only `durable_env`.
-        let mut launch_env = self.cfg.base_environment.clone();
-        launch_env.extend(parsed.environment);
+        // Prepare EnvironmentFile (merged base_environment below spec_env + notice/receipt paths).
+        // Ephemeral 0600 file carries EYVAN_SECRET_* for the running service and is removed on
+        // terminal cleanup; the durable JSON record above holds only `durable_env`.
+        let mut launch_env = self.base_environment.clone();
+        for (k, v) in &spec_env {
+            launch_env.insert(k.clone(), v.clone());
+        }
         let (notice_path, receipt_path, _) = self.notice_file_paths(&remote_id);
         launch_env
             .entry(RECLAIM_NOTICE_PATH_ENV.to_string())
@@ -1379,66 +1623,53 @@ impl SystemdTransientServiceExecutor {
         self.write_env_file(&remote_id, &launch_env)?;
 
         let rewritten = rewrite_workload_entrypoint(
-            &parsed.entrypoint,
-            self.cfg.callable_shim.as_deref(),
-            self.cfg.python_bin.as_deref(),
+            &entrypoint,
+            self.callable_shim.as_deref(),
+            self.python_bin.as_deref(),
         );
         let staged_entrypoint = self.stage_large_setup_if_needed(&remote_id, &rewritten)?;
 
-        let mut args: Vec<String> = [
-            "systemd-run",
-            "--quiet",
-            "--no-block",
-            &format!("--unit={unit_name}"),
-            &format!("--description=Eyvan workload {unit_name}"),
-            "--service-type=exec",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
-        if self.cfg.use_exit_type_cgroup {
-            args.push("--property=ExitType=cgroup".into());
+        let mut args = vec![
+            "systemd-run".to_string(),
+            "--quiet".to_string(),
+            "--no-block".to_string(),
+            format!("--unit={unit_name}"),
+            format!("--description=Eyvan workload {unit_name}"),
+            "--service-type=exec".to_string(),
+        ];
+        if self.use_exit_type_cgroup {
+            args.push("--property=ExitType=cgroup".to_string());
         }
-        args.extend(
-            [
-                "--property=RemainAfterExit=yes",
-                "--property=KillMode=control-group",
-            ]
-            .into_iter()
-            .map(String::from),
-        );
-        if let Some(grace) = parsed.stop_grace_s {
+        args.push("--property=RemainAfterExit=yes".to_string());
+        args.push("--property=KillMode=control-group".to_string());
+        if let Some(grace) = spec
+            .get("stop_grace_s")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
             args.push(format!("--property=TimeoutStopSec={}", grace as u64));
         }
-        args.extend(
-            [
-                "--property=StandardOutput=journal",
-                "--property=StandardError=journal",
-                "--property=LimitMEMLOCK=infinity",
-                "--property=LimitNOFILE=100000",
-                "--property=NoNewPrivileges=yes",
-            ]
-            .into_iter()
-            .map(String::from),
-        );
+        args.push("--property=StandardOutput=journal".to_string());
+        args.push("--property=StandardError=journal".to_string());
+        args.push("--property=LimitMEMLOCK=infinity".to_string());
+        args.push("--property=LimitNOFILE=100000".to_string());
+        args.push("--property=NoNewPrivileges=yes".to_string());
         args.push(format!(
             "--property=EnvironmentFile={}",
             self.env_file_path(&remote_id).display()
         ));
-        if let Some(ref u) = self.cfg.workload_user {
-            args.push(format!("--property=User={u}"));
+        if let Some(ref user) = self.workload_user {
+            args.push(format!("--property=User={user}"));
         }
-        if let Some(ref g) = self.cfg.workload_group {
-            args.push(format!("--property=Group={g}"));
+        if let Some(ref group) = self.workload_group {
+            args.push(format!("--property=Group={group}"));
         }
-        if let Some(ref wd) = self.cfg.workload_directory {
+        if let Some(ref wd) = self.workload_directory {
             args.push(format!("--property=WorkingDirectory={}", wd.display()));
         }
-        args.extend([
-            "/bin/sh".into(),
-            "-c".into(),
-            escape_systemd_exec_arg(&staged_entrypoint),
-        ]);
+        args.push("/bin/sh".to_string());
+        args.push("-c".to_string());
+        args.push(escape_systemd_exec_arg(&staged_entrypoint));
 
         let res = self.runner.run(&args);
         if res.returncode == 0 {
@@ -1455,37 +1686,272 @@ impl SystemdTransientServiceExecutor {
             } else if !detail.is_empty() {
                 detail
             } else {
-                "systemd-run failed".into()
+                "systemd-run failed".to_string()
             }
         };
         match outcome {
-            UnitOutcome::Present => {
-                record.insert("updated_at".into(), Value::String(utcnow_iso()));
+            UnitOutcome::Missing => {
+                Self::set_status(
+                    &mut record,
+                    ExecutionWorkloadStatus::Failed,
+                    format!("failed to launch systemd service: {launch_detail}"),
+                );
+                self.cleanup_terminal_files(&remote_id, &mut record);
                 atomic_write_json(&record_path, &record, 0o600)?;
-                Ok(remote_id)
-            }
-            UnitOutcome::Missing | UnitOutcome::Unavailable => {
-                let (st, msg, flags) = if outcome == UnitOutcome::Missing {
-                    (
-                        ExecutionWorkloadStatus::Failed,
-                        format!("failed to launch systemd service: {launch_detail}"),
-                        2,
-                    )
-                } else {
-                    (
-                        ExecutionWorkloadStatus::Indeterminate,
-                        format!(
-                            "cannot determine whether systemd service launched: {launch_detail}"
-                        ),
-                        0,
-                    )
-                };
-                self.commit_status(&remote_id, &mut record, st, msg, flags)?;
-                Err(internal(format!(
+                Err(ExecutorError::Internal(format!(
                     "failed to launch systemd execution {remote_id:?}: {launch_detail}"
                 )))
             }
+            UnitOutcome::Unavailable => {
+                Self::set_status(
+                    &mut record,
+                    ExecutionWorkloadStatus::Indeterminate,
+                    format!("cannot determine whether systemd service launched: {launch_detail}"),
+                );
+                atomic_write_json(&record_path, &record, 0o600)?;
+                Err(ExecutorError::Internal(format!(
+                    "failed to launch systemd execution {remote_id:?}: {launch_detail}"
+                )))
+            }
+            UnitOutcome::Present => {
+                record.insert("updated_at".to_string(), Value::String(utcnow_iso()));
+                atomic_write_json(&record_path, &record, 0o600)?;
+                Ok(remote_id)
+            }
         }
+    }
+
+    fn claim_logical_workload_sync(
+        &self,
+        workload_id: &str,
+        remote_id: &str,
+        context: &MutationModel,
+    ) -> Result<(), ExecutorError> {
+        let path = self.workload_fence_path(workload_id);
+        let mut predecessor: Option<(u64, String, String)> = None;
+        if let Some(current) = load_json_object(&path)? {
+            let gen = current
+                .get("generation")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| {
+                    ExecutorError::StaleMutation(format!(
+                        "logical workload {workload_id:?} has an invalid persisted fence"
+                    ))
+                })?;
+            let token = current
+                .get("fencing_token")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ExecutorError::StaleMutation(format!(
+                        "logical workload {workload_id:?} has an invalid persisted fence"
+                    ))
+                })?;
+            let owner = current
+                .get("remote_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ExecutorError::StaleMutation(format!(
+                        "logical workload {workload_id:?} has an invalid persisted fence"
+                    ))
+                })?;
+            if context.generation < gen {
+                return Err(ExecutorError::StaleMutation(format!(
+                    "generation {} is older than logical workload {workload_id:?} generation {gen}",
+                    context.generation
+                )));
+            }
+            if context.generation == gen {
+                if token != context.fencing_token {
+                    return Err(ExecutorError::StaleMutation(format!(
+                        "fencing token does not own logical workload {workload_id:?} generation {gen}"
+                    )));
+                }
+                if owner != remote_id {
+                    return Err(ExecutorError::StaleMutation(format!(
+                        "submission {remote_id:?} does not own logical workload {workload_id:?} generation {gen}"
+                    )));
+                }
+                return Ok(());
+            }
+            predecessor = Some((gen, token.to_string(), owner.to_string()));
+        }
+        if let Some((pred_gen, pred_token, pred_remote)) = &predecessor {
+            self.retire_sync(
+                pred_remote,
+                &MutationModel {
+                    idempotency_key: format!("supersede:{workload_id}:{}", context.generation),
+                    generation: *pred_gen,
+                    fencing_token: pred_token.clone(),
+                    correlation_id: None,
+                },
+            )?;
+        }
+        let mut fence = Map::new();
+        fence.insert(
+            "workload_id".to_string(),
+            Value::String(workload_id.to_string()),
+        );
+        fence.insert(
+            "generation".to_string(),
+            Value::Number(context.generation.into()),
+        );
+        fence.insert(
+            "fencing_token".to_string(),
+            Value::String(context.fencing_token.clone()),
+        );
+        fence.insert(
+            "remote_id".to_string(),
+            Value::String(remote_id.to_string()),
+        );
+        if let Some((pred_gen, pred_token, pred_remote)) = predecessor {
+            fence.insert(
+                "predecessor".to_string(),
+                json!({
+                    "generation": pred_gen,
+                    "fencing_token": pred_token,
+                    "remote_id": pred_remote,
+                }),
+            );
+        }
+        fence.insert("updated_at".to_string(), Value::String(utcnow_iso()));
+        atomic_write_json(&path, &fence, 0o600)?;
+        Ok(())
+    }
+
+    async fn retire_async(
+        &self,
+        remote_id: String,
+        context: MutationModel,
+    ) -> Result<(), ExecutorError> {
+        let this = self.clone();
+        let rid = remote_id.clone();
+        let ctx_init = context.clone();
+        let incarnation_opt: Option<i64> = tokio::task::spawn_blocking(move || {
+            let record_path = this.record_path(&rid);
+            let _lock = FileLock::acquire_exclusive(&this.record_lock_path(&rid))?;
+            let Some(mut record) = load_json_object(&record_path)? else {
+                return Ok::<Option<i64>, ExecutorError>(None);
+            };
+            validate_record_fence(&rid, &record, &ctx_init, "systemd execution")?;
+            let inc = record
+                .get("incarnation")
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let mut retire_keys = record
+                .get("retire_keys")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(bound_inc) = retire_keys
+                .get(&ctx_init.idempotency_key)
+                .and_then(Value::as_i64)
+            {
+                if bound_inc != inc {
+                    return Ok(None);
+                }
+            }
+            retire_keys.insert(ctx_init.idempotency_key.clone(), Value::Number(inc.into()));
+            record.insert("retire_keys".to_string(), Value::Object(retire_keys));
+            atomic_write_json(&record_path, &record, 0o600)?;
+            Ok(Some(inc))
+        })
+        .await
+        .map_err(|err| ExecutorError::Internal(format!("systemd retire init failed: {err}")))??;
+
+        let Some(incarnation) = incarnation_opt else {
+            return Ok(());
+        };
+
+        let timeout_s = std::env::var("EYVAN_SUPERSEDE_WAIT_TIMEOUT_S")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(300.0)
+            .max(0.1);
+        let poll_s = std::env::var("EYVAN_SUPERSEDE_POLL_S")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.1)
+            .max(0.01);
+        let deadline = Instant::now() + Duration::from_secs_f64(timeout_s);
+
+        loop {
+            let this_step = self.clone();
+            let rid_step = remote_id.clone();
+            let ctx_step = context.clone();
+            let done = tokio::task::spawn_blocking(move || {
+                let record_path = this_step.record_path(&rid_step);
+                let obs = this_step.status(&rid_step)?;
+                if obs.status.is_terminal() {
+                    let _lock =
+                        FileLock::acquire_exclusive(&this_step.record_lock_path(&rid_step))?;
+                    if let Some(mut record) = load_json_object(&record_path)? {
+                        validate_record_fence(&rid_step, &record, &ctx_step, "systemd execution")?;
+                        if record
+                            .get("incarnation")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0)
+                            != incarnation
+                        {
+                            return Ok::<bool, ExecutorError>(true);
+                        }
+                        this_step.cleanup_terminal_files(&rid_step, &mut record);
+                        record.insert("retired".to_string(), Value::Bool(true));
+                        atomic_write_json(&record_path, &record, 0o600)?;
+                    }
+                    return Ok(true);
+                }
+                {
+                    let _retire_lock =
+                        FileLock::acquire_exclusive(&this_step.retire_stop_lock_path(&rid_step))?;
+                    let _ = this_step.stop_locked(&rid_step, &ctx_step);
+                }
+                Ok(false)
+            })
+            .await
+            .map_err(|err| {
+                ExecutorError::Internal(format!("systemd retire step failed: {err}"))
+            })??;
+
+            if done {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs_f64(poll_s)).await;
+        }
+
+        let this_timeout = self.clone();
+        let rid_timeout = remote_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let record_path = this_timeout.record_path(&rid_timeout);
+            let _lock = FileLock::acquire_exclusive(&this_timeout.record_lock_path(&rid_timeout))?;
+            if let Some(mut record) = load_json_object(&record_path)? {
+                if record
+                    .get("incarnation")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    != incarnation
+                {
+                    return Ok::<(), ExecutorError>(());
+                }
+                Self::set_status(
+                    &mut record,
+                    ExecutionWorkloadStatus::Indeterminate,
+                    "systemd retirement timed out; workload ownership is ambiguous".to_string(),
+                );
+                atomic_write_json(&record_path, &record, 0o600)?;
+            }
+            Err(ExecutorError::Internal(format!(
+                "cannot safely retire systemd execution {rid_timeout:?} before its timeout"
+            )))
+        })
+        .await
+        .map_err(|err| ExecutorError::Internal(format!("systemd retire finalize failed: {err}")))?
     }
 
     fn checkpoint_sync(
@@ -1496,40 +1962,81 @@ impl SystemdTransientServiceExecutor {
         context: MutationModel,
     ) -> Result<String, ExecutorError> {
         if hook.trim().is_empty() {
-            return Err(bad_cfg("native-systemd checkpoint hook must be non-empty"));
+            return Err(ExecutorError::InvalidConfig(
+                "native-systemd checkpoint hook must be non-empty".to_string(),
+            ));
         }
-        let Some(source) = self.store.read_record_locked(remote_id)? else {
-            return Err(internal(format!(
-                "systemd execution {remote_id:?} is absent"
-            )));
+        let source = {
+            let _lock = FileLock::acquire_exclusive(&self.record_lock_path(remote_id))?;
+            let Some(src) = load_json_object(&self.record_path(remote_id))? else {
+                return Err(ExecutorError::Internal(format!(
+                    "systemd execution {remote_id:?} is absent"
+                )));
+            };
+            validate_record_fence(remote_id, &src, &context, "systemd execution")?;
+            if src.get("status").and_then(Value::as_str)
+                == Some(ExecutionWorkloadStatus::Indeterminate.as_str())
+            {
+                return Err(ExecutorError::Internal(format!(
+                    "cannot checkpoint ambiguous systemd execution {remote_id:?}"
+                )));
+            }
+            src
         };
-        validate_record_fence(remote_id, &source, &context, "systemd execution")?;
-        if record_status(&source) == Some(ExecutionWorkloadStatus::Indeterminate) {
-            return Err(internal(format!(
-                "cannot checkpoint ambiguous systemd execution {remote_id:?}"
-            )));
+        let source_env: BTreeMap<String, String> = source
+            .get("environment")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut env = without_distributed_topology_overrides(&source_env);
+        for (k, v) in &source_env {
+            if k == "EYVAN_HOST_REGION" || k.starts_with("EYVAN_CROSS_REGION_") {
+                env.insert(k.clone(), v.clone());
+            }
         }
-        let source_env = record_env_map(&source);
-        let mut env = build_diagnostic_env(&source_env, remote_id);
         let rank = checkpoint_rank(&source_env);
         if let Some(r) = rank {
-            env.insert("EYVAN_CHECKPOINT_RANK".into(), r.to_string());
+            env.insert("EYVAN_CHECKPOINT_RANK".to_string(), r.to_string());
         }
-        env.extend([
-            (
-                "EYVAN_CHECKPOINT_URI".into(),
-                rank_uri(output_uri, None, rank),
+        env.insert("EYVAN_SOURCE_JOB_ID".to_string(), remote_id.to_string());
+        env.insert(
+            "EYVAN_CHECKPOINT_URI".to_string(),
+            rank_checkpoint_uri(output_uri, rank),
+        );
+        env.insert(
+            "EYVAN_CHECKPOINT_BASE_URI".to_string(),
+            output_uri.unwrap_or("").to_string(),
+        );
+        env.insert(
+            "EYVAN_PROFILE_URI".to_string(),
+            rank_profile_uri(output_uri, rank),
+        );
+        let mut spec = Map::new();
+        spec.insert("entrypoint".to_string(), Value::String(hook.to_string()));
+        spec.insert(
+            "submission_id".to_string(),
+            Value::String(context.idempotency_key.clone()),
+        );
+        spec.insert(
+            "environment".to_string(),
+            Value::Object(
+                env.into_iter()
+                    .map(|(k, v)| (k, Value::String(v)))
+                    .collect(),
             ),
-            (
-                "EYVAN_CHECKPOINT_BASE_URI".into(),
-                output_uri.unwrap_or("").into(),
-            ),
-            (
-                "EYVAN_PROFILE_URI".into(),
-                rank_uri(output_uri, Some("profiles"), rank),
-            ),
-        ]);
-        let spec = build_checkpoint_spec(hook, &context.idempotency_key, remote_id, env);
+        );
+        spec.insert(
+            "gang".to_string(),
+            json!({"replicas": 1, "per_replica": {"cpu": 1}}),
+        );
+        spec.insert(
+            "metadata".to_string(),
+            json!({"eyvan_operation": "checkpoint", "eyvan_source_job_id": remote_id}),
+        );
         self.submit_sync(spec, context)
     }
 
@@ -1540,48 +2047,82 @@ impl SystemdTransientServiceExecutor {
         timeout_s: f64,
     ) -> Result<Value, ExecutorError> {
         if command.is_empty() {
-            return Err(bad_cfg("exec requires a command"));
+            return Err(ExecutorError::InvalidConfig(
+                "exec requires a command".to_string(),
+            ));
         }
-        let Some(source) = self.store.read_record_locked(remote_id)? else {
-            return Err(internal(format!(
+        let source = {
+            let _lock = FileLock::acquire_exclusive(&self.record_lock_path(remote_id))?;
+            load_json_object(&self.record_path(remote_id))?
+        };
+        let Some(source) = source else {
+            return Err(ExecutorError::Internal(format!(
                 "systemd execution {remote_id:?} is absent"
             )));
         };
         let unit_name = source.get("unit_name").and_then(Value::as_str);
         if record_secret_bearing(&source) {
             return Ok(json!({
-                "remote_id": remote_id, "unit_name": unit_name, "command": [],
-                "exit_code": Value::Null, "stdout": "", "stderr": "", "output_suppressed": true,
+                "remote_id": remote_id,
+                "unit_name": unit_name,
+                "command": [],
+                "exit_code": Value::Null,
+                "stdout": "",
+                "stderr": "",
+                "output_suppressed": true,
             }));
         }
-        let mut env = build_diagnostic_env(&record_env_map(&source), remote_id);
-        if let Some(cg) = record_nonempty_str(&source, "control_group") {
-            env.insert("EYVAN_SOURCE_CONTROL_GROUP".into(), cg.into());
+        let source_env: BTreeMap<String, String> = source
+            .get("environment")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut env = without_distributed_topology_overrides(&source_env);
+        for (k, v) in &source_env {
+            if k == "EYVAN_HOST_REGION" || k.starts_with("EYVAN_CROSS_REGION_") {
+                env.insert(k.clone(), v.clone());
+            }
         }
+        env.insert("EYVAN_SOURCE_JOB_ID".to_string(), remote_id.to_string());
+        if let Some(cg) = source
+            .get("control_group")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            env.insert("EYVAN_SOURCE_CONTROL_GROUP".to_string(), cg.to_string());
+        }
+
         let bounded_timeout_s = timeout_s.clamp(0.1, 600.0);
-        let mut invocation: Vec<String> = [
-            "systemd-run",
-            "--quiet",
-            "--pipe",
-            "--collect",
-            "--wait",
-            &format!(
+        let mut invocation = vec![
+            "systemd-run".to_string(),
+            "--quiet".to_string(),
+            "--pipe".to_string(),
+            "--collect".to_string(),
+            "--wait".to_string(),
+            format!(
                 "--property=RuntimeMaxSec={}",
                 (bounded_timeout_s as u64).max(1)
             ),
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
-        invocation.extend(env.iter().map(|(k, v)| format!("--setenv={k}={v}")));
-        invocation.push("--".into());
-        invocation.extend(command.iter().map(|part| escape_systemd_exec_arg(part)));
+        ];
+        for (k, v) in &env {
+            invocation.push(format!("--setenv={k}={v}"));
+        }
+        invocation.push("--".to_string());
+        for part in &command {
+            invocation.push(escape_systemd_exec_arg(part));
+        }
         let res = self.runner.run_with_timeout(
             &invocation,
             Duration::from_secs_f64(bounded_timeout_s + 15.0),
         );
         Ok(json!({
-            "remote_id": remote_id, "unit_name": unit_name, "command": command,
+            "remote_id": remote_id,
+            "unit_name": unit_name,
+            "command": command,
             "exit_code": res.returncode,
             "stdout": redact_secret_material(&res.stdout),
             "stderr": redact_secret_material(&res.stderr),
@@ -1597,36 +2138,39 @@ enum UnitOutcome {
 }
 
 fn checkpoint_rank(env: &BTreeMap<String, String>) -> Option<u64> {
-    ["EYVAN_DISTRIBUTED_PROCESS_ID", "JAX_PROCESS_ID"]
-        .into_iter()
-        .find_map(|key| env.get(key)?.trim().parse::<u64>().ok())
+    for key in ["EYVAN_DISTRIBUTED_PROCESS_ID", "JAX_PROCESS_ID"] {
+        if let Some(raw) = env.get(key) {
+            if let Ok(rank) = raw.trim().parse::<u64>() {
+                return Some(rank);
+            }
+        }
+    }
+    None
 }
 
-fn rank_uri(output_uri: Option<&str>, sub: Option<&str>, rank: Option<u64>) -> String {
+fn rank_checkpoint_uri(output_uri: Option<&str>, rank: Option<u64>) -> String {
     let Some(uri) = output_uri.filter(|s| !s.is_empty()) else {
         return String::new();
     };
-    let trimmed = uri.trim_end_matches('/');
-    match (sub, rank) {
-        (Some(s), Some(r)) => format!("{trimmed}/{s}/rank-{r}"),
-        (Some(s), None) => format!("{trimmed}/{s}"),
-        (None, Some(r)) => format!("{trimmed}/rank-{r}"),
-        (None, None) => uri.to_string(),
+    match rank {
+        Some(r) => format!("{}/rank-{r}", uri.trim_end_matches('/')),
+        None => uri.to_string(),
+    }
+}
+
+fn rank_profile_uri(output_uri: Option<&str>, rank: Option<u64>) -> String {
+    let Some(uri) = output_uri.filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    let base = format!("{}/profiles", uri.trim_end_matches('/'));
+    match rank {
+        Some(r) => format!("{base}/rank-{r}"),
+        None => base,
     }
 }
 
 fn parse_optional_i64(value: Option<&String>) -> Option<i64> {
     value.and_then(|s| s.trim().parse::<i64>().ok())
-}
-
-async fn spawn_exec<T, F>(label: &'static str, f: F) -> Result<T, ExecutorError>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, ExecutorError> + Send + 'static,
-{
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| ExecutorError::Internal(format!("{label} failed: {e}")))?
 }
 
 impl ExecutionBackend for SystemdTransientServiceExecutor {
@@ -1636,40 +2180,48 @@ impl ExecutionBackend for SystemdTransientServiceExecutor {
         context: MutationModel,
     ) -> BoxFuture<'a, Result<String, ExecutorError>> {
         let this = self.clone();
-        Box::pin(spawn_exec("systemd submit task", move || {
-            this.submit_sync(spec, context)
-        }))
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || this.submit_sync(spec, context))
+                .await
+                .map_err(|err| {
+                    ExecutorError::Internal(format!("systemd submit task failed: {err}"))
+                })?
+        })
     }
 
     fn status(&self, remote_id: &str) -> Result<ExecutionWorkloadObservation, ExecutorError> {
-        let record_path = self.store.record_path(remote_id);
-        let _lock = FileLock::acquire_exclusive(&self.store.record_lock_path(remote_id))?;
-        let obs = |status: ExecutionWorkloadStatus, message: String| ExecutionWorkloadObservation {
-            remote_id: remote_id.to_string(),
-            status,
-            message,
-        };
+        let record_path = self.record_path(remote_id);
+        let _lock = FileLock::acquire_exclusive(&self.record_lock_path(remote_id))?;
         let Some(mut record) = load_json_object(&record_path)? else {
-            return Ok(obs(
-                ExecutionWorkloadStatus::NotFound,
-                "systemd execution is absent".into(),
-            ));
+            return Ok(ExecutionWorkloadObservation {
+                remote_id: remote_id.to_string(),
+                status: ExecutionWorkloadStatus::NotFound,
+                message: "systemd execution is absent".to_string(),
+            });
         };
+
         let suppress = record_secret_bearing(&record);
-        let Some(current_status) = record_status(&record) else {
+        let persisted_status = record
+            .get("status")
+            .and_then(Value::as_str)
+            .and_then(ExecutionWorkloadStatus::from_wire_str);
+        let Some(current_status) = persisted_status else {
             let msg = if suppress {
-                OUTPUT_SUPPRESSED
+                OUTPUT_SUPPRESSED.to_string()
             } else {
-                "invalid durable record: missing or unsupported status"
-            }
-            .to_string();
-            return self.commit_status(
-                remote_id,
+                "invalid durable record: missing or unsupported status".to_string()
+            };
+            Self::set_status(
                 &mut record,
                 ExecutionWorkloadStatus::Indeterminate,
-                msg,
-                0,
+                msg.clone(),
             );
+            atomic_write_json(&record_path, &record, 0o600)?;
+            return Ok(ExecutionWorkloadObservation {
+                remote_id: remote_id.to_string(),
+                status: ExecutionWorkloadStatus::Indeterminate,
+                message: msg,
+            });
         };
         let current_msg = secret_safe_message(
             record.get("message").and_then(Value::as_str).unwrap_or(""),
@@ -1678,36 +2230,68 @@ impl ExecutionBackend for SystemdTransientServiceExecutor {
         if current_status.is_terminal() {
             self.cleanup_terminal_files(remote_id, &mut record);
             atomic_write_json(&record_path, &record, 0o600)?;
-            return Ok(obs(current_status, current_msg));
+            return Ok(ExecutionWorkloadObservation {
+                remote_id: remote_id.to_string(),
+                status: current_status,
+                message: current_msg,
+            });
         }
-        if current_status == ExecutionWorkloadStatus::Indeterminate
-            && record_bool(&record, UNRECOVERABLE_INDETERMINATE_FIELD)
+        let unrecoverable = record
+            .get(UNRECOVERABLE_INDETERMINATE_FIELD)
+            .and_then(Value::as_bool)
+            == Some(true);
+        if current_status == ExecutionWorkloadStatus::Indeterminate && unrecoverable {
+            return Ok(ExecutionWorkloadObservation {
+                remote_id: remote_id.to_string(),
+                status: current_status,
+                message: current_msg,
+            });
+        }
+
+        // Boot ID change proves transient systemd service was lost on reboot.
+        if let Some(recorded_boot) = record
+            .get("boot_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
         {
-            return Ok(obs(current_status, current_msg));
-        }
-        if let Some(rec_boot) = record_nonempty_str(&record, "boot_id") {
-            if self
-                .boot_id_reader
-                .read_boot_id()
-                .is_some_and(|cur| cur != rec_boot)
-            {
-                return self.commit_status(
-                    remote_id,
-                    &mut record,
-                    ExecutionWorkloadStatus::Lost,
-                    "host boot ID changed; transient systemd service was lost".into(),
-                    2,
-                );
+            if let Some(current_boot) = self.boot_id_reader.read_boot_id() {
+                if current_boot != recorded_boot {
+                    let msg =
+                        "host boot ID changed; transient systemd service was lost".to_string();
+                    Self::set_status(&mut record, ExecutionWorkloadStatus::Lost, msg.clone());
+                    self.cleanup_terminal_files(remote_id, &mut record);
+                    atomic_write_json(&record_path, &record, 0o600)?;
+                    return Ok(ExecutionWorkloadObservation {
+                        remote_id: remote_id.to_string(),
+                        status: ExecutionWorkloadStatus::Lost,
+                        message: msg,
+                    });
+                }
             }
         }
-        let Some(unit_name) = record_unit_name(&record).map(str::to_string) else {
-            return self.commit_status(
-                remote_id,
+
+        let Some(unit_name) = record
+            .get("unit_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            let msg = "systemd execution record has no unit name".to_string();
+            Self::set_status(
                 &mut record,
                 ExecutionWorkloadStatus::Indeterminate,
-                "systemd execution record has no unit name".into(),
-                1,
+                msg.clone(),
             );
+            record.insert(
+                UNRECOVERABLE_INDETERMINATE_FIELD.to_string(),
+                Value::Bool(true),
+            );
+            atomic_write_json(&record_path, &record, 0o600)?;
+            return Ok(ExecutionWorkloadObservation {
+                remote_id: remote_id.to_string(),
+                status: ExecutionWorkloadStatus::Indeterminate,
+                message: msg,
+            });
         };
 
         let (outcome, props, detail) = self.show_unit(&unit_name);
@@ -1715,54 +2299,69 @@ impl ExecutionBackend for SystemdTransientServiceExecutor {
             UnitOutcome::Missing => {
                 let msg =
                     "systemd service disappeared before a terminal state was recorded".to_string();
-                let _ = fs::remove_file(self.env_file_path(remote_id));
-                let _ = fs::remove_file(self.setup_file_path(remote_id).0);
-                self.commit_status(
-                    remote_id,
+                Self::set_status(
                     &mut record,
                     ExecutionWorkloadStatus::Indeterminate,
                     msg.clone(),
-                    1,
-                )?;
-                Ok(obs(
-                    ExecutionWorkloadStatus::Indeterminate,
-                    secret_safe_message(&msg, suppress),
-                ))
+                );
+                record.insert(
+                    UNRECOVERABLE_INDETERMINATE_FIELD.to_string(),
+                    Value::Bool(true),
+                );
+                let _ = fs::remove_file(self.env_file_path(remote_id));
+                let (setup_path, _) = self.setup_file_path(remote_id);
+                let _ = fs::remove_file(setup_path);
+                atomic_write_json(&record_path, &record, 0o600)?;
+                Ok(ExecutionWorkloadObservation {
+                    remote_id: remote_id.to_string(),
+                    status: ExecutionWorkloadStatus::Indeterminate,
+                    message: secret_safe_message(&msg, suppress),
+                })
             }
             UnitOutcome::Unavailable => {
                 let msg = if suppress {
-                    OUTPUT_SUPPRESSED.into()
+                    OUTPUT_SUPPRESSED.to_string()
                 } else {
                     format!(
                         "cannot observe systemd service: {}",
                         redact_secret_material(&detail)
                     )
                 };
-                self.commit_status(
-                    remote_id,
+                Self::set_status(
                     &mut record,
                     ExecutionWorkloadStatus::Indeterminate,
-                    msg,
-                    0,
-                )
+                    msg.clone(),
+                );
+                atomic_write_json(&record_path, &record, 0o600)?;
+                Ok(ExecutionWorkloadObservation {
+                    remote_id: remote_id.to_string(),
+                    status: ExecutionWorkloadStatus::Indeterminate,
+                    message: msg,
+                })
             }
             UnitOutcome::Present => {
-                let (new_status, raw_msg) =
-                    self.status_from_properties(&record, &props.unwrap_or_default());
+                let props = props.unwrap_or_default();
+                let (new_status, raw_msg) = self.status_from_properties(&record, &props);
                 let msg = secret_safe_message(&raw_msg, suppress);
+                Self::set_status(&mut record, new_status, msg.clone());
                 if new_status.is_terminal()
                     && record.get("checkpoint_uri").is_none_or(Value::is_null)
                 {
-                    if let Some(uri) =
-                        read_checkpoint_receipt_uri(&self.notice_file_paths(remote_id).1)
-                    {
-                        record.insert("checkpoint_uri".into(), Value::String(uri));
+                    let (_, receipt_path, _) = self.notice_file_paths(remote_id);
+                    if let Some(uri) = read_checkpoint_receipt_uri(&receipt_path) {
+                        record.insert("checkpoint_uri".to_string(), Value::String(uri));
                     }
                 }
                 if new_status == ExecutionWorkloadStatus::Running || new_status.is_terminal() {
                     let _ = fs::remove_file(self.env_file_path(remote_id));
                 }
-                self.commit_status(remote_id, &mut record, new_status, msg, 2)
+                self.cleanup_terminal_files(remote_id, &mut record);
+                atomic_write_json(&record_path, &record, 0o600)?;
+                Ok(ExecutionWorkloadObservation {
+                    remote_id: remote_id.to_string(),
+                    status: new_status,
+                    message: msg,
+                })
             }
         }
     }
@@ -1774,11 +2373,14 @@ impl ExecutionBackend for SystemdTransientServiceExecutor {
     ) -> BoxFuture<'a, Result<(), ExecutorError>> {
         let this = self.clone();
         let rid = remote_id.to_string();
-        Box::pin(spawn_exec("systemd stop task", move || {
-            let _retire_lock =
-                FileLock::acquire_exclusive(&this.store.retire_stop_lock_path(&rid))?;
-            this.stop_locked(&rid, &context)
-        }))
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                let _retire_lock = FileLock::acquire_exclusive(&this.retire_stop_lock_path(&rid))?;
+                this.stop_locked(&rid, &context)
+            })
+            .await
+            .map_err(|err| ExecutorError::Internal(format!("systemd stop task failed: {err}")))?
+        })
     }
 
     fn retire<'a>(
@@ -1802,9 +2404,15 @@ impl ExecutionBackend for SystemdTransientServiceExecutor {
         let rid = remote_id.to_string();
         let hook_s = hook.to_string();
         let out_uri = output_uri.map(str::to_string);
-        Box::pin(spawn_exec("systemd checkpoint task", move || {
-            this.checkpoint_sync(&rid, &hook_s, out_uri.as_deref(), context)
-        }))
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                this.checkpoint_sync(&rid, &hook_s, out_uri.as_deref(), context)
+            })
+            .await
+            .map_err(|err| {
+                ExecutorError::Internal(format!("systemd checkpoint task failed: {err}"))
+            })?
+        })
     }
 
     fn notify_reclaim(
@@ -1814,67 +2422,97 @@ impl ExecutionBackend for SystemdTransientServiceExecutor {
         grace_s: u32,
         context: MutationModel,
     ) -> Result<(), ExecutorError> {
-        let record_path = self.store.record_path(remote_id);
+        let record_path = self.record_path(remote_id);
         let (notice_path, _, notice_mode) = self.notice_file_paths(remote_id);
         let unit_name = {
-            let _lock = FileLock::acquire_exclusive(&self.store.record_lock_path(remote_id))?;
+            let _lock = FileLock::acquire_exclusive(&self.record_lock_path(remote_id))?;
             let Some(mut record) = load_json_object(&record_path)? else {
                 return Ok(());
             };
             validate_record_fence(remote_id, &record, &context, "systemd execution")?;
-            if record_status(&record).is_some_and(ExecutionWorkloadStatus::is_terminal) {
+            let status = record
+                .get("status")
+                .and_then(Value::as_str)
+                .and_then(ExecutionWorkloadStatus::from_wire_str);
+            if status.is_some_and(ExecutionWorkloadStatus::is_terminal) {
                 return Ok(());
             }
-            let Some(unit) = record_unit_name(&record).map(str::to_string) else {
+            let Some(unit) = record
+                .get("unit_name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
                 return Ok(());
             };
             atomic_write_json(&notice_path, &notice, notice_mode)?;
-            record.insert("reclaim_notified".into(), Value::Bool(true));
-            record.insert("stop_grace_s".into(), Value::Number(grace_s.max(1).into()));
+            record.insert("reclaim_notified".to_string(), Value::Bool(true));
             record.insert(
-                "message".into(),
-                Value::String("systemd graceful reclaim notice delivered".into()),
+                "stop_grace_s".to_string(),
+                Value::Number(grace_s.max(1).into()),
             );
-            record.insert("updated_at".into(), Value::String(utcnow_iso()));
+            record.insert(
+                "message".to_string(),
+                Value::String("systemd graceful reclaim notice delivered".to_string()),
+            );
+            record.insert("updated_at".to_string(), Value::String(utcnow_iso()));
             atomic_write_json(&record_path, &record, 0o600)?;
             unit
         };
-        let _ = self.run_cmd(&[
-            "systemctl",
-            "kill",
-            "--signal=SIGUSR1",
-            "--kill-who=all",
-            &unit_name,
+        let _ = self.runner.run(&[
+            "systemctl".into(),
+            "kill".into(),
+            "--signal=SIGUSR1".into(),
+            "--kill-who=all".into(),
+            unit_name,
         ]);
         Ok(())
     }
 
     fn read_checkpoint_uri(&self, remote_id: &str) -> Option<String> {
+        if let Ok(Some(record)) = load_json_object(&self.record_path(remote_id)) {
+            if let Some(stored) = record.get("checkpoint_uri").and_then(Value::as_str) {
+                let trimmed = stored.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
         let (_, receipt_path, _) = self.notice_file_paths(remote_id);
-        let record = load_json_object(&self.store.record_path(remote_id))
-            .ok()
-            .flatten();
-        resolve_checkpoint_uri(record.as_ref(), receipt_path)
+        read_checkpoint_receipt_uri(&receipt_path)
     }
 
     fn logs(&self, remote_id: &str) -> Result<String, ExecutorError> {
-        let Some(record) = self.store.read_record_locked(remote_id)? else {
-            return Ok(String::new());
+        let unit_name = {
+            let _lock = FileLock::acquire_exclusive(&self.record_lock_path(remote_id))?;
+            let Some(record) = load_json_object(&self.record_path(remote_id))? else {
+                return Ok(String::new());
+            };
+            if record_secret_bearing(&record) {
+                return Ok(String::new());
+            }
+            let Some(unit) = record
+                .get("unit_name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                return Ok(String::new());
+            };
+            unit
         };
-        if record_secret_bearing(&record) {
-            return Ok(String::new());
-        }
-        let Some(unit_name) = record_unit_name(&record).map(str::to_string) else {
-            return Ok(String::new());
-        };
-        let unit = format!("--unit={unit_name}");
-        let res = self.run_cmd(&["journalctl", "--no-pager", "--output=cat", &unit]);
+        let res = self.runner.run(&[
+            "journalctl".into(),
+            "--no-pager".into(),
+            "--output=cat".into(),
+            format!("--unit={unit_name}"),
+        ]);
         if res.returncode != 0 {
             let detail = redact_secret_material(res.stderr.trim());
             let suffix = if detail.is_empty() {
-                "journalctl failed"
+                "journalctl failed".to_string()
             } else {
-                &detail
+                detail
             };
             return Err(ExecutorError::LogsUnavailable(format!(
                 "cannot read systemd journal for unit {unit_name:?}: {suffix}"
@@ -1889,27 +2527,37 @@ impl ExecutionBackend for SystemdTransientServiceExecutor {
         after: &str,
         limit: usize,
     ) -> Result<LogPage, ExecutorError> {
-        let Some(record) = self.store.read_record_locked(remote_id)? else {
-            return Ok(LogPage::unavailable("no durable execution record"));
+        let unit_name = {
+            let _lock = FileLock::acquire_exclusive(&self.record_lock_path(remote_id))?;
+            let Some(record) = load_json_object(&self.record_path(remote_id))? else {
+                return Ok(LogPage::unavailable("no durable execution record"));
+            };
+            if record_secret_bearing(&record) {
+                return Ok(LogPage::unavailable(OUTPUT_SUPPRESSED));
+            }
+            let Some(unit) = record
+                .get("unit_name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                return Ok(LogPage::unavailable("execution record has no unit"));
+            };
+            unit
         };
-        if record_secret_bearing(&record) {
-            return Ok(LogPage::unavailable(OUTPUT_SUPPRESSED));
-        }
-        let Some(unit_name) = record_unit_name(&record).map(str::to_string) else {
-            return Ok(LogPage::unavailable("execution record has no unit"));
-        };
+
         let max_lines = limit.max(1);
         let mut args = vec![
-            "journalctl".into(),
-            "--no-pager".into(),
-            "--output=json".into(),
-            "--all".into(),
+            "journalctl".to_string(),
+            "--no-pager".to_string(),
+            "--output=json".to_string(),
+            "--all".to_string(),
             format!("--unit={unit_name}"),
             format!("--lines={max_lines}"),
         ];
         if !after.is_empty() {
             args.push(format!("--after-cursor={after}"));
-            args.push("--lines=all".into());
+            args.push("--lines=all".to_string());
         }
         let res = if after.is_empty() {
             self.runner.run(&args)
@@ -1920,7 +2568,7 @@ impl ExecutionBackend for SystemdTransientServiceExecutor {
         if res.returncode != 0 {
             let detail = redact_secret_material(res.stderr.trim());
             return Ok(LogPage::unavailable(if detail.is_empty() {
-                "journalctl failed".into()
+                "journalctl failed".to_string()
             } else {
                 detail
             }));
@@ -1932,8 +2580,12 @@ impl ExecutionBackend for SystemdTransientServiceExecutor {
             .collect::<Vec<_>>()
             .join("\n");
         let redacted = redact_secret_material(&bounded);
-        if let Some(ref host_override) = self.cfg.local_host_override {
-            let opt = (!host_override.is_empty()).then_some(host_override.as_str());
+        if let Some(ref host_override) = self.local_host_override {
+            let opt = if host_override.is_empty() {
+                None
+            } else {
+                Some(host_override.as_str())
+            };
             Ok(parse_journal_json_with_host(&redacted, 0, opt))
         } else {
             Ok(parse_journal_json(&redacted, 0))
@@ -1941,27 +2593,42 @@ impl ExecutionBackend for SystemdTransientServiceExecutor {
     }
 
     fn process_status(&self, remote_id: &str) -> Result<Value, ExecutorError> {
-        let Some(record) = self.store.read_record_locked(remote_id)? else {
-            return Ok(
-                json!({"remote_id": remote_id, "observed": false, "detail": "no durable execution record"}),
-            );
+        let record = {
+            let _lock = FileLock::acquire_exclusive(&self.record_lock_path(remote_id))?;
+            load_json_object(&self.record_path(remote_id))?
+        };
+        let Some(record) = record else {
+            return Ok(json!({
+                "remote_id": remote_id,
+                "observed": false,
+                "detail": "no durable execution record",
+            }));
         };
         if record_secret_bearing(&record) {
-            return Ok(
-                json!({"remote_id": remote_id, "observed": false, "detail": OUTPUT_SUPPRESSED, "output_suppressed": true}),
-            );
+            return Ok(json!({
+                "remote_id": remote_id,
+                "observed": false,
+                "detail": OUTPUT_SUPPRESSED,
+                "output_suppressed": true,
+            }));
         }
-        let Some(unit_name) = record_unit_name(&record) else {
-            return Ok(
-                json!({"remote_id": remote_id, "observed": false, "detail": "execution record has no unit"}),
-            );
+        let Some(unit_name) = record
+            .get("unit_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(json!({
+                "remote_id": remote_id,
+                "observed": false,
+                "detail": "execution record has no unit",
+            }));
         };
         let (outcome, props, detail) = self.show_unit(unit_name);
         if outcome != UnitOutcome::Present {
-            let label = if outcome == UnitOutcome::Missing {
-                "missing"
-            } else {
-                "unavailable"
+            let label = match outcome {
+                UnitOutcome::Missing => "missing",
+                UnitOutcome::Unavailable => "unavailable",
+                UnitOutcome::Present => "present",
             };
             return Ok(json!({
                 "remote_id": remote_id,
@@ -1972,9 +2639,12 @@ impl ExecutionBackend for SystemdTransientServiceExecutor {
         }
         let props = props.unwrap_or_default();
         let control_group = props.get("ControlGroup").cloned().unwrap_or_default();
-        let pids = (!control_group.is_empty())
-            .then(|| self.cgroup_pids_reader.read_cgroup_pids(&control_group))
-            .flatten();
+        let pids = if control_group.is_empty() {
+            None
+        } else {
+            self.cgroup_pids_reader.read_cgroup_pids(&control_group)
+        };
+        let process_count = pids.as_ref().map(Vec::len);
         Ok(json!({
             "remote_id": remote_id,
             "unit_name": unit_name,
@@ -1985,8 +2655,8 @@ impl ExecutionBackend for SystemdTransientServiceExecutor {
             "main_pid": parse_optional_i64(props.get("MainPID")),
             "exec_main_status": parse_optional_i64(props.get("ExecMainStatus")),
             "control_group": control_group,
-            "process_count": pids.as_ref().map(Vec::len),
             "pids": pids,
+            "process_count": process_count,
             "detail": redact_secret_material(&detail),
         }))
     }
@@ -1999,9 +2669,13 @@ impl ExecutionBackend for SystemdTransientServiceExecutor {
     ) -> BoxFuture<'a, Result<Value, ExecutorError>> {
         let this = self.clone();
         let rid = remote_id.to_string();
-        Box::pin(spawn_exec("systemd exec task", move || {
-            this.exec_in_workload_sync(&rid, command, timeout_s)
-        }))
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || {
+                this.exec_in_workload_sync(&rid, command, timeout_s)
+            })
+            .await
+            .map_err(|err| ExecutorError::Internal(format!("systemd exec task failed: {err}")))?
+        })
     }
 
     fn shutdown<'a>(&'a self) -> BoxFuture<'a, ()> {
@@ -2145,7 +2819,11 @@ mod tests {
                         }
                     }
                 }
-                _ => SystemdCommandResult::error("unknown cmd"),
+                _ => SystemdCommandResult {
+                    returncode: 127,
+                    stdout: String::new(),
+                    stderr: "unknown cmd".to_string(),
+                },
             }
         }
     }
@@ -2191,13 +2869,16 @@ mod tests {
         )
         .unwrap();
 
-        let spec = json_object(json!({
+        let spec = json!({
             "entrypoint": "python train.py --lr $LR",
             "submission_id": "sd-job-1",
             "environment": {"LR": "1e-4", "JAX_COORDINATOR_ADDRESS": "192.0.2.10:12345"},
             "gang": {"replicas": 1, "per_replica": {"cpu": 1}},
             "metadata": {"eyvan_workload_id": "sd-job-1"},
-        }));
+        })
+        .as_object()
+        .unwrap()
+        .clone();
         let ctx = MutationModel {
             idempotency_key: "sd-k1".to_string(),
             generation: 1,
@@ -2331,7 +3012,7 @@ mod tests {
         .unwrap();
 
         // 1) Setup staging when `dependency_entry --setup` contains `%` + secret-bearing suppression
-        let secret_spec = json_object(json!({
+        let secret_spec = json!({
             "entrypoint": "python -m eyvan.worker.runtime.dependency_entry --setup '{\"pct\": \"100%\"}' -- echo ok",
             "submission_id": "sd-secret-1",
             "environment": {
@@ -2340,7 +3021,10 @@ mod tests {
             },
             "gang": {"replicas": 1, "per_replica": {"cpu": 1}},
             "metadata": {"eyvan_workload_id": "sd-secret-1"},
-        }));
+        })
+        .as_object()
+        .unwrap()
+        .clone();
         let ctx1 = MutationModel {
             idempotency_key: "k-s1".to_string(),
             generation: 2,
@@ -2395,13 +3079,16 @@ mod tests {
         assert!(!exec.env_file_path(&rid).exists());
 
         // 2) Exit-95 cross-region transfer ban detection on failed unit
-        let ban_spec = json_object(json!({
+        let ban_spec = json!({
             "entrypoint": "echo fail",
             "submission_id": "sd-ban-1",
             "environment": {},
             "gang": {"replicas": 1, "per_replica": {"cpu": 1}},
             "metadata": {"eyvan_workload_id": "sd-ban-1"},
-        }));
+        })
+        .as_object()
+        .unwrap()
+        .clone();
         let ban_id = exec.submit(ban_spec, ctx1).await.unwrap();
         let ban_unit = systemd_unit_name(&ban_id).unwrap();
         {
@@ -2522,13 +3209,16 @@ mod tests {
             for idx in 0..4 {
                 let e = Arc::clone(&exec);
                 handles.push(tokio::spawn(async move {
-                    let spec = json_object(json!({
+                    let spec = json!({
                         "entrypoint": "echo hi",
                         "submission_id": format!("starve-{idx}"),
                         "environment": {},
                         "gang": {"replicas": 1, "per_replica": {"cpu": 1}},
                         "metadata": {"eyvan_workload_id": format!("starve-{idx}")},
-                    }));
+                    })
+                    .as_object()
+                    .unwrap()
+                    .clone();
                     let ctx = MutationModel {
                         idempotency_key: format!("k-starve-{idx}"),
                         generation: 1,
