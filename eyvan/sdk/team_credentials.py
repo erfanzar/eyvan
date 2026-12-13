@@ -3,7 +3,18 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Owner-only store of personal team tokens and per-plane TLS trust, keyed by control-plane URL."""
+"""Owner-only store of personal team tokens and per-plane TLS trust, keyed by control-plane URL.
+
+Separate from the context file on purpose: contexts are documented as
+non-secret and may be shared or printed, while this file holds bearer
+credentials. It is written atomically with mode 0600 and refused when it is
+not a regular file owned by this user.
+
+A plane may also carry the TLS trust ``eyvan login`` established for it: a
+private CA (``--ca-file``) or one exact pinned certificate (a self-signed or
+bare-IP plane, confirmed by its SHA-256 fingerprint). The trust applies to that
+plane's URL only and is used by every SDK transport aimed at it.
+"""
 
 from __future__ import annotations
 
@@ -13,10 +24,11 @@ import os
 import ssl
 import stat
 import typing as tp
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from eyvan._internal.owner_only_store import atomic_write_text
+from eyvan._internal.workspace import create_private_directory
 
 DEFAULT_TEAM_CREDENTIALS_PATH = Path("~/.eyvan/team-credentials.json")
 _MAX_BYTES = 1024 * 1024
@@ -34,17 +46,20 @@ def normalize_fingerprint(value: str) -> str:
     """Return a SHA-256 fingerprint as 64 lowercase hex digits, accepting ``SHA256:AB:CD..`` forms."""
 
     text = value.strip().lower()
-    if "=" in text:
+    if "=" in text:  # `openssl x509 -fingerprint -sha256` prints "sha256 Fingerprint=AB:CD:..."
         text = text.split("=", 1)[1]
-    digits = "".join(ch for ch in text.removeprefix("sha256:").removeprefix("sha256 ") if ch not in ": ")
-    if len(digits) != 64 or any(ch not in "0123456789abcdef" for ch in digits):
+    text = text.removeprefix("sha256:").removeprefix("sha256 ")
+    digits = "".join(character for character in text if character not in ": ")
+    if len(digits) != 64 or any(character not in "0123456789abcdef" for character in digits):
         raise ValueError("a SHA-256 fingerprint is 64 hex digits (colons optional)")
     return digits
 
 
 def display_fingerprint(digits: str) -> str:
+    """Render 64 hex digits the way browsers show them: ``SHA256:AB:CD:...``."""
+
     upper = digits.upper()
-    return "SHA256:" + ":".join(upper[i : i + 2] for i in range(0, len(upper), 2))
+    return "SHA256:" + ":".join(upper[index : index + 2] for index in range(0, len(upper), 2))
 
 
 def _certificate_blocks(pem: str) -> list[str]:
@@ -61,6 +76,8 @@ def _certificate_blocks(pem: str) -> list[str]:
 
 
 def certificate_fingerprint(pem: str) -> str:
+    """Return the SHA-256 fingerprint of the first certificate in ``pem``."""
+
     blocks = _certificate_blocks(pem)
     if not blocks:
         raise ValueError("no certificate found")
@@ -77,6 +94,8 @@ class PlaneTrust:
 
     @classmethod
     def from_pem(cls, kind: str, pem: str) -> PlaneTrust:
+        """Validate certificate-only PEM and build trust of ``kind``."""
+
         if kind not in (TRUST_CA, TRUST_PINNED):
             raise ValueError(f"unknown trust kind {kind!r}")
         if "PRIVATE KEY" in pem:
@@ -92,13 +111,23 @@ class PlaneTrust:
         return cls(kind=kind, pem=bundle, fingerprint=certificate_fingerprint(bundle))
 
     def ssl_context(self) -> ssl.SSLContext:
+        """Return a verifying context for this plane.
+
+        A CA is *added* to system trust and hostnames are still checked. A pinned
+        certificate is the *only* trust anchor -- no system CAs -- so hostname
+        checking can be off without accepting anything else: a bare IP rarely has
+        a matching SAN, and only the holder of the pinned key can complete the
+        handshake.
+        """
+
         if self.kind == TRUST_CA:
             context = ssl.create_default_context()
-        else:
-            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            context.check_hostname = False
-            context.verify_mode = ssl.CERT_REQUIRED
-            context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+            context.load_verify_locations(cadata=self.pem)
+            return context
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_REQUIRED
+        context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
         context.load_verify_locations(cadata=self.pem)
         return context
 
@@ -117,7 +146,7 @@ class TeamCredential:
     email: str
     trust: PlaneTrust | None = None
 
-    def __repr__(self) -> str:
+    def __repr__(self) -> str:  # never print the token
         return f"TeamCredential(url={self.url!r}, subject={self.subject!r}, token_id={self.token_id!r})"
 
 
@@ -161,16 +190,26 @@ class TeamCredentialStore:
         return {str(url): dict(entry) for url, entry in planes.items() if isinstance(entry, dict)}
 
     def _save(self, planes: dict[str, dict[str, tp.Any]]) -> None:
-        atomic_write_text(self.path, json.dumps({"version": 1, "planes": planes}, indent=2, sort_keys=True), mode=0o600)
+        create_private_directory(self.path.parent)
+        temporary = self.path.with_name(f".{self.path.name}-{uuid.uuid4().hex}")
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                json.dump({"version": 1, "planes": planes}, stream, indent=2, sort_keys=True)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self.path)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
 
     def get(self, url: str) -> TeamCredential | None:
-        normalized = url.rstrip("/")
-        entry = self._load().get(normalized)
+        entry = self._load().get(url.rstrip("/"))
         if entry is None:
             return None
         try:
             return TeamCredential(
-                url=normalized,
+                url=url.rstrip("/"),
                 token=entry["token"],
                 token_id=entry["token_id"],
                 subject=entry["subject"],
@@ -195,8 +234,9 @@ class TeamCredentialStore:
             "token_id": credential.token_id,
             "subject": credential.subject,
             "email": credential.email,
-            **({"trust": credential.trust.document()} if credential.trust is not None else {}),
         }
+        if credential.trust is not None:
+            entry["trust"] = credential.trust.document()
         planes[credential.url.rstrip("/")] = entry
         self._save(planes)
 
@@ -209,6 +249,8 @@ class TeamCredentialStore:
 
 
 def team_token_or_warn(url: str, warn: tp.Callable[[str], None] | None = None) -> str | None:
+    """Return the stored token for ``url``; report (never raise) an unsafe store."""
+
     try:
         return TeamCredentialStore().token_for(url)
     except TeamCredentialError as error:
@@ -218,6 +260,12 @@ def team_token_or_warn(url: str, warn: tp.Callable[[str], None] | None = None) -
 
 
 def plane_trust_httpx_options(url: str) -> dict[str, ssl.SSLContext]:
+    """Return ``httpx`` ``verify`` options for the trust ``eyvan login`` stored for ``url``.
+
+    Empty when there is none (or the store cannot be read), so callers keep
+    their existing default; an unsafe store is reported by the token lookup.
+    """
+
     try:
         trust = TeamCredentialStore().trust_for(url)
     except TeamCredentialError:
