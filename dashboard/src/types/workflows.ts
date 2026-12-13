@@ -7,6 +7,7 @@ import type { PriorityBand } from "./common";
 import type { WorkloadDetail } from "./workloads";
 
 export type WorkflowVisibility = "private" | "shared" | "team";
+
 export type EasyDeLWorkflowMode =
   | "sft"
   | "preference"
@@ -17,6 +18,7 @@ export type EasyDeLWorkflowMode =
   | "eval"
   | "serve"
   | "custom";
+
 export type WorkflowHookTarget =
   | "pre_init"
   | "register_optimizer"
@@ -26,9 +28,9 @@ export type WorkflowHookTarget =
   | "pre_action"
   | "post_action"
   | "custom_step";
+
 export type HookInputValueType = "str" | "int" | "float" | "bool" | "json";
 export type HookInvokeMode = "call" | "factory" | "pass_ref";
-export type EasyDeLBenchmarkCategory = "math" | "science" | "coding" | "agentic" | "lm_eval";
 
 export interface WorkflowPackageSpec {
   id: string;
@@ -139,6 +141,7 @@ export interface WorkflowRecord {
   archived: boolean;
   created_at: string;
   updated_at: string;
+  /** Live server enrichments on list summary items (`GET /api/v1/workflows`). */
   latest_workload_state?: string | null;
   latest_workload_id?: string | null;
   has_extensions?: boolean;
@@ -274,13 +277,20 @@ export interface EasyDeLParserEntry {
   summary?: string;
 }
 
-export interface EasyDeLEnvironmentEntry extends EasyDeLParserEntry {
+export interface EasyDeLEnvironmentEntry {
+  id: string;
   name?: string;
+  aliases?: string[];
+  class?: string;
+  module?: string;
+  summary?: string;
   protocol?: string;
   requires_git?: boolean;
   init_params?: string[];
   [key: string]: unknown;
 }
+
+export type EasyDeLBenchmarkCategory = "math" | "science" | "coding" | "agentic" | "lm_eval";
 
 export interface EasyDeLBenchmarkSpec {
   id: string;
@@ -329,10 +339,16 @@ export interface EasyDeLCatalogResponse {
   actions: Record<string, { aliases?: string[]; params?: Record<string, unknown>; deprecated_params?: string[] }>;
 }
 
-export interface EasyDeLTrainerSchemaResponse extends EasyDeLTrainerSummary {
+export interface EasyDeLTrainerSchemaResponse {
+  id: string;
   trainer: string;
+  class: string;
+  module: string;
+  family: string;
+  summary: string;
   mro: string[];
   aliases: string[];
+  elarge_trainer_type: string;
   essential: Array<{ field: string; why: string }>;
   essential_one_of: Array<{ fields: string[]; why: string }>;
   launch_inputs: Record<string, { required: boolean; why: string }>;
@@ -452,14 +468,22 @@ export interface WorkflowListResponse {
   next_cursor?: string | null;
 }
 
-export interface WorkflowCreateRequest extends EasyDeLValidateRequest {
+export interface WorkflowCreateRequest {
+  org_id?: string;
+  project_id?: string;
   name: string;
   description?: string;
   mode?: EasyDeLWorkflowMode;
   tags?: string[];
   visibility?: WorkflowVisibility;
   shared_with?: string[];
+  elarge_config?: Record<string, unknown>;
+  elarge_yaml?: string;
+  runtime?: Partial<EasyDeLRuntimeSpec>;
+  hardware?: Partial<WorkflowHardwareTemplate>;
   tracking?: Partial<WorkflowTrackingTemplate>;
+  environment?: Record<string, string>;
+  secret_mounts?: Record<string, string>;
   labels?: Record<string, string>;
   change_note?: string;
 }
@@ -468,8 +492,6 @@ export interface WorkflowCreateResponse {
   workflow: WorkflowRecord;
   revision: WorkflowRevisionRecord;
 }
-
-export type WorkflowForkResponse = WorkflowCreateResponse;
 
 export interface WorkflowDetailResponse {
   workflow: WorkflowRecord;
@@ -480,14 +502,32 @@ export interface WorkflowDetailResponse {
   recent_launches: WorkflowLaunchItem[];
 }
 
-export interface WorkflowPatchRequest extends Omit<WorkflowCreateRequest, "name"> {
+export interface WorkflowPatchRequest {
+  org_id?: string;
+  project_id?: string;
   expected_version?: number;
   name?: string;
+  description?: string;
+  mode?: EasyDeLWorkflowMode;
+  tags?: string[];
+  visibility?: WorkflowVisibility;
+  shared_with?: string[];
   archived?: boolean;
+  elarge_config?: Record<string, unknown>;
+  elarge_yaml?: string;
+  runtime?: Partial<EasyDeLRuntimeSpec>;
+  hardware?: Partial<WorkflowHardwareTemplate>;
+  tracking?: Partial<WorkflowTrackingTemplate>;
+  environment?: Record<string, string>;
+  secret_mounts?: Record<string, string>;
+  labels?: Record<string, string>;
+  change_note?: string;
   re_resolve_refs?: boolean;
 }
 
-export interface WorkflowPatchResponse extends WorkflowCreateResponse {
+export interface WorkflowPatchResponse {
+  workflow: WorkflowRecord;
+  revision: WorkflowRevisionRecord;
   created_new_revision: boolean;
 }
 
@@ -561,6 +601,11 @@ export interface WorkflowForkRequest {
   description?: string;
   visibility?: WorkflowVisibility;
   preserve_allowed_secret_mounts?: boolean;
+}
+
+export interface WorkflowForkResponse {
+  workflow: WorkflowRecord;
+  revision: WorkflowRevisionRecord;
 }
 
 export interface WorkflowLaunchRequest {

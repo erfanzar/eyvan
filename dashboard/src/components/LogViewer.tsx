@@ -21,10 +21,10 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
+import { ErrorCard } from "./ErrorCard";
 import { copyTextToClipboard } from "../lib/clipboard";
 import { enrichLogEntry, parseAnsiSegments, processLogEntries, type ProcessedLogRow } from "../lib/logFormat";
 import type { LogEntry } from "../types";
-import { ErrorCard } from "./ErrorCard";
 
 const LOG_LEVELS = ["all", "DEBUG", "INFO", "WARN", "ERROR"] as const;
 const PIN_TO_BOTTOM_PX = 48;
@@ -44,51 +44,56 @@ export interface LogViewerProps {
 
 function AnsiMessage({ text }: { text: string }) {
   const segments = useMemo(() => parseAnsiSegments(text), [text]);
-  if (!segments.length) return null;
-  const styled = (s: (typeof segments)[number]) =>
-    Boolean(s.color || s.bg || s.bold || s.dim || s.italic || s.underline);
-  if (segments.length === 1 && !styled(segments[0])) return <>{segments[0].text}</>;
+  if (segments.length === 0) return null;
+  if (
+    segments.length === 1 &&
+    !segments[0].color &&
+    !segments[0].bg &&
+    !segments[0].bold &&
+    !segments[0].dim &&
+    !segments[0].italic &&
+    !segments[0].underline
+  ) {
+    return <>{segments[0].text}</>;
+  }
   return (
     <>
-      {segments.map((s, i) =>
-        styled(s) ? (
+      {segments.map((seg, idx) => {
+        const hasStyle = Boolean(seg.color || seg.bg || seg.bold || seg.dim || seg.italic || seg.underline);
+        if (!hasStyle) return <span key={idx}>{seg.text}</span>;
+        return (
           <span
-            key={i}
+            key={idx}
             style={{
-              color: s.color,
-              backgroundColor: s.bg,
-              fontWeight: s.bold ? 600 : undefined,
-              opacity: s.dim ? 0.68 : undefined,
-              fontStyle: s.italic ? "italic" : undefined,
-              textDecoration: s.underline ? "underline" : undefined,
+              color: seg.color,
+              backgroundColor: seg.bg,
+              fontWeight: seg.bold ? 600 : undefined,
+              opacity: seg.dim ? 0.68 : undefined,
+              fontStyle: seg.italic ? "italic" : undefined,
+              textDecoration: seg.underline ? "underline" : undefined,
             }}
           >
-            {s.text}
+            {seg.text}
           </span>
-        ) : (
-          <span key={i}>{s.text}</span>
-        ),
-      )}
+        );
+      })}
     </>
   );
 }
 
-function formatLogTime(ts?: string): string {
-  if (!ts) return "";
-  if (ts.length >= 23 && (ts[10] === "T" || ts[10] === " ")) return ts.slice(11, 23);
-  return /(\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?)/.exec(ts)?.[1] ?? ts.slice(0, 12);
+function formatLogTime(timestamp?: string): string {
+  if (!timestamp) return "";
+  if (timestamp.length >= 23 && (timestamp[10] === "T" || timestamp[10] === " ")) {
+    return timestamp.slice(11, 23);
+  }
+  const timeMatch = /(\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?)/.exec(timestamp);
+  return timeMatch ? timeMatch[1] : timestamp.slice(0, 12);
 }
 
-const formatRowPlainText = (row: ProcessedLogRow) =>
-  [
-    row.entry.timestamp ? `[${row.entry.timestamp}]` : null,
-    row.entry.level ?? null,
-    row.ranks.length > 1 ? `[${row.ranks.join(", ")}]` : row.entry.rank ? `[${row.entry.rank}]` : null,
-    row.entry.component ? `(${row.entry.component})` : null,
-    row.entry.plainText,
-  ]
-    .filter(Boolean)
-    .join(" ");
+function formatRanksSummary(ranks: string[]): string {
+  if (ranks.length <= 1) return ranks[0] ?? "";
+  return `${ranks.length} ranks`;
+}
 
 export function LogViewer({
   entries,
@@ -116,6 +121,7 @@ export function LogViewer({
   const streamRef = useRef<HTMLDivElement | null>(null);
   const pinnedRef = useRef(true);
 
+  // Reset per-workload filter expansion state on workload switch.
   useEffect(() => {
     setRankFilter("all");
     setExpandedRowIds(new Set());
@@ -123,27 +129,34 @@ export function LogViewer({
 
   const enriched = useMemo(() => entries.map(enrichLogEntry), [entries]);
 
+  // Distinct ranks sorted numerically (`rank 0`, `rank 1`, ..., `rank 15`) with raw line counts.
   const rankOptions = useMemo(() => {
     const counts = new Map<string, { rank: string; num: number; count: number }>();
     for (const item of enriched) {
       if (!item.rank) continue;
-      const cur = counts.get(item.rank);
-      if (cur) cur.count += 1;
+      const existing = counts.get(item.rank);
+      if (existing) existing.count += 1;
       else counts.set(item.rank, { rank: item.rank, num: item.rankNumber ?? Number.MAX_SAFE_INTEGER, count: 1 });
     }
     return [...counts.values()].sort((a, b) => a.num - b.num || a.rank.localeCompare(b.rank));
   }, [enriched]);
 
+  // Level counts across the current rank filter for informative level badges.
+  const levelCounts = useMemo(() => {
+    const counts: Record<string, number> = { all: 0, DEBUG: 0, INFO: 0, WARN: 0, ERROR: 0 };
+    for (const item of enriched) {
+      if (rankFilter !== "all" && item.rank !== rankFilter) continue;
+      counts.all += 1;
+      if (item.level && item.level in counts) counts[item.level] += 1;
+    }
+    return counts;
+  }, [enriched, rankFilter]);
+
+  // Apply rank filter before deduping so selecting a specific rank shows only that rank's stream.
   const rankFiltered = useMemo(
-    () => (rankFilter === "all" ? enriched : enriched.filter((i) => i.rank === rankFilter)),
+    () => (rankFilter === "all" ? enriched : enriched.filter((item) => item.rank === rankFilter)),
     [enriched, rankFilter],
   );
-
-  const levelCounts = useMemo(() => {
-    const counts: Record<string, number> = { all: rankFiltered.length, DEBUG: 0, INFO: 0, WARN: 0, ERROR: 0 };
-    for (const item of rankFiltered) if (item.level && item.level in counts) counts[item.level] += 1;
-    return counts;
-  }, [rankFiltered]);
 
   const processedRows = useMemo(
     () => processLogEntries(rankFiltered, { dedupe, collapseProgress }),
@@ -151,73 +164,87 @@ export function LogViewer({
   );
 
   const visibleRows = useMemo(() => {
-    const q = logQuery.trim().toLowerCase();
+    const query = logQuery.trim().toLowerCase();
     return processedRows.filter((row) => {
       const { entry } = row;
       if (logLevel !== "all" && entry.level !== logLevel) return false;
-      if (!q) return true;
+      if (!query) return true;
       return (
-        entry.plainText.toLowerCase().includes(q) ||
-        (entry.component?.toLowerCase().includes(q) ?? false) ||
-        (entry.rank?.toLowerCase().includes(q) ?? false) ||
-        row.ranks.some((r) => r.toLowerCase().includes(q))
+        entry.plainText.toLowerCase().includes(query) ||
+        (entry.component?.toLowerCase().includes(query) ?? false) ||
+        (entry.rank?.toLowerCase().includes(query) ?? false) ||
+        row.ranks.some((r) => r.toLowerCase().includes(query))
       );
     });
   }, [processedRows, logLevel, logQuery]);
 
-  const collapsedCount = Math.max(0, rankFiltered.length - processedRows.length);
+  const rawInScope = rankFiltered.length;
+  const collapsedCount = Math.max(0, rawInScope - processedRows.length);
   const hasMetadata = useMemo(
     () => visibleRows.some((r) => Boolean(r.entry.timestamp || r.entry.level || r.entry.rank || r.entry.component)),
     [visibleRows],
   );
 
   useEffect(() => {
-    const el = streamRef.current;
-    if (following && el && pinnedRef.current) el.scrollTop = el.scrollHeight;
+    const element = streamRef.current;
+    if (!following || !element || !pinnedRef.current) return;
+    element.scrollTop = element.scrollHeight;
   }, [visibleRows, following]);
 
-  const toggleExpandRow = (id: string) =>
+  const toggleExpandRow = (id: string) => {
     setExpandedRowIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
+  };
+
+  const formatRowPlainText = (row: ProcessedLogRow) => {
+    const parts = [
+      row.entry.timestamp ? `[${row.entry.timestamp}]` : null,
+      row.entry.level ?? null,
+      row.ranks.length > 1 ? `[${row.ranks.join(", ")}]` : row.entry.rank ? `[${row.entry.rank}]` : null,
+      row.entry.component ? `(${row.entry.component})` : null,
+      row.entry.plainText,
+    ].filter(Boolean);
+    return parts.join(" ");
+  };
+
+  const copySingleRow = async (row: ProcessedLogRow) => {
+    if (await copyTextToClipboard(formatRowPlainText(row))) {
+      setCopiedId(row.id);
+      globalThis.setTimeout(() => setCopiedId((cur) => (cur === row.id ? null : cur)), 1400);
+    }
+  };
+
+  const copyVisibleLogs = async () => {
+    const text = visibleRows.map(formatRowPlainText).join("\n");
+    if (await copyTextToClipboard(text)) {
+      setCopiedAll(true);
+      globalThis.setTimeout(() => setCopiedAll(false), 1600);
+    }
+  };
 
   const downloadVisibleLogs = () => {
-    const url = URL.createObjectURL(
-      new Blob([visibleRows.map(formatRowPlainText).join("\n")], { type: "text/plain;charset=utf-8" }),
-    );
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `${workloadId}-logs.log`;
-    a.click();
+    const text = visibleRows.map(formatRowPlainText).join("\n");
+    const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `${workloadId}-logs.log`;
+    anchor.click();
     URL.revokeObjectURL(url);
   };
 
-  const toggles = [
-    {
-      active: dedupe,
-      set: () => setDedupe((v) => !v),
-      icon: Layers,
-      label: "Dedupe",
-      title: "Merge identical lines across ranks and consecutive repeats",
-    },
-    {
-      active: collapseProgress,
-      set: () => setCollapseProgress((v) => !v),
-      icon: Sparkles,
-      label: "Fold bars",
-      title: "Collapse sequential tqdm progress bar ticks into the latest update",
-    },
-    {
-      active: wrapLines,
-      set: () => setWrapLines((v) => !v),
-      icon: WrapText,
-      label: "Wrap",
-      title: "Toggle line wrapping",
-    },
-  ];
+  const jumpToBottom = () => {
+    const element = streamRef.current;
+    if (!element) return;
+    pinnedRef.current = true;
+    element.scrollTop = element.scrollHeight;
+    setShowJumpButton(false);
+  };
+
   const hasActiveFilters = Boolean(logQuery.trim() || logLevel !== "all" || rankFilter !== "all");
 
   return (
@@ -230,7 +257,7 @@ export function LogViewer({
             type="search"
             placeholder="Search log output, component, or rank…"
             value={logQuery}
-            onChange={(e) => setLogQuery(e.target.value)}
+            onChange={(event) => setLogQuery(event.target.value)}
           />
           {logQuery && (
             <button
@@ -245,26 +272,31 @@ export function LogViewer({
         </label>
 
         <div className="segmented segmented-mono" role="group" aria-label="Filter log level">
-          {LOG_LEVELS.map((level) => (
-            <button
-              key={level}
-              type="button"
-              className={logLevel === level ? "segment-active" : ""}
-              aria-pressed={logLevel === level}
-              onClick={() => setLogLevel(level)}
-            >
-              {level === "all" ? "ALL" : level}
-              {level !== "all" && levelCounts[level] > 0 && (
-                <span className="log-level-count">{levelCounts[level]}</span>
-              )}
-            </button>
-          ))}
+          {LOG_LEVELS.map((level) => {
+            const count = levelCounts[level] ?? 0;
+            return (
+              <button
+                key={level}
+                type="button"
+                className={logLevel === level ? "segment-active" : ""}
+                aria-pressed={logLevel === level}
+                onClick={() => setLogLevel(level)}
+              >
+                {level === "all" ? "ALL" : level}
+                {level !== "all" && count > 0 && <span className="log-level-count">{count}</span>}
+              </button>
+            );
+          })}
         </div>
 
         {rankOptions.length > 1 && (
           <label className="select-field log-rank-select">
             <span className="sr-only">Filter by rank</span>
-            <select aria-label="Filter by rank" value={rankFilter} onChange={(e) => setRankFilter(e.target.value)}>
+            <select
+              aria-label="Filter by rank"
+              value={rankFilter}
+              onChange={(event) => setRankFilter(event.target.value)}
+            >
               <option value="all">All ranks ({rankOptions.length})</option>
               {rankOptions.map((item) => (
                 <option key={item.rank} value={item.rank}>
@@ -276,19 +308,36 @@ export function LogViewer({
         )}
 
         <div className="log-toolbar-toggles" role="group" aria-label="Log view options">
-          {toggles.map(({ active, set, icon: Icon, label, title }) => (
-            <button
-              key={label}
-              type="button"
-              className={`log-toggle-chip${active ? " log-toggle-chip-active" : ""}`}
-              aria-pressed={active}
-              title={title}
-              onClick={set}
-            >
-              <Icon size={12} aria-hidden="true" />
-              {label}
-            </button>
-          ))}
+          <button
+            type="button"
+            className={`log-toggle-chip${dedupe ? " log-toggle-chip-active" : ""}`}
+            aria-pressed={dedupe}
+            title="Merge identical lines across ranks and consecutive repeats"
+            onClick={() => setDedupe((v) => !v)}
+          >
+            <Layers size={12} aria-hidden="true" />
+            Dedupe
+          </button>
+          <button
+            type="button"
+            className={`log-toggle-chip${collapseProgress ? " log-toggle-chip-active" : ""}`}
+            aria-pressed={collapseProgress}
+            title="Collapse sequential tqdm progress bar ticks into the latest update"
+            onClick={() => setCollapseProgress((v) => !v)}
+          >
+            <Sparkles size={12} aria-hidden="true" />
+            Fold bars
+          </button>
+          <button
+            type="button"
+            className={`log-toggle-chip${wrapLines ? " log-toggle-chip-active" : ""}`}
+            aria-pressed={wrapLines}
+            title="Toggle line wrapping"
+            onClick={() => setWrapLines((v) => !v)}
+          >
+            <WrapText size={12} aria-hidden="true" />
+            Wrap
+          </button>
         </div>
 
         <span className="spacer" />
@@ -301,13 +350,7 @@ export function LogViewer({
                 className="icon-button icon-button-bordered"
                 aria-label="Copy visible logs"
                 title={copiedAll ? "Copied!" : "Copy visible logs"}
-                onClick={() =>
-                  void copyTextToClipboard(visibleRows.map(formatRowPlainText).join("\n")).then((ok) => {
-                    if (!ok) return;
-                    setCopiedAll(true);
-                    globalThis.setTimeout(() => setCopiedAll(false), 1600);
-                  })
-                }
+                onClick={() => void copyVisibleLogs()}
               >
                 {copiedAll ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
               </button>
@@ -370,23 +413,25 @@ export function LogViewer({
           role="log"
           aria-label="Workload logs"
           ref={streamRef}
-          onScroll={(e) => {
-            const el = e.currentTarget;
-            const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < PIN_TO_BOTTOM_PX;
+          onScroll={(event) => {
+            const element = event.currentTarget;
+            const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight < PIN_TO_BOTTOM_PX;
             pinnedRef.current = atBottom;
-            setShowJumpButton(!atBottom && el.scrollHeight > el.clientHeight + 80);
+            setShowJumpButton(!atBottom && element.scrollHeight > element.clientHeight + 80);
           }}
         >
           {visibleRows.map((row) => {
             const { entry } = row;
+            const isExpandable = row.mergedEntries.length > 1;
             const isExpanded = expandedRowIds.has(row.id);
-            const rankBadge = row.ranks.length > 1 ? `${row.ranks.length} ranks` : (row.ranks[0] ?? "");
+            const isBare = !hasMetadata;
+            const levelClass = entry.level ? ` log-${entry.level.toLowerCase()}` : "";
+            const stderrClass = entry.stream === "stderr" ? " log-stderr" : "";
+            const rankBadgeText = row.ranks.length > 1 ? formatRanksSummary(row.ranks) : (row.ranks[0] ?? "");
             return (
               <div className="log-row-group" key={row.id}>
-                <div
-                  className={`log-line${entry.level ? ` log-${entry.level.toLowerCase()}` : ""}${entry.stream === "stderr" ? " log-stderr" : ""}${!hasMetadata ? " log-bare" : ""}`}
-                >
-                  {hasMetadata && (
+                <div className={`log-line${levelClass}${stderrClass}${isBare ? " log-bare" : ""}`}>
+                  {!isBare && (
                     <>
                       <time title={entry.timestamp ?? undefined}>{formatLogTime(entry.timestamp)}</time>
                       <span className="log-level-cell">
@@ -412,10 +457,10 @@ export function LogViewer({
                             ) : (
                               <ChevronRight size={10} aria-hidden="true" />
                             )}
-                            {rankBadge}
+                            {rankBadgeText}
                           </button>
                         ) : (
-                          <span className="log-rank-text">{rankBadge}</span>
+                          <span className="log-rank-text">{rankBadgeText}</span>
                         )}
                       </span>
                     </>
@@ -463,13 +508,7 @@ export function LogViewer({
                       className="log-copy-row"
                       aria-label="Copy log line"
                       title={copiedId === row.id ? "Copied" : "Copy line"}
-                      onClick={() =>
-                        void copyTextToClipboard(formatRowPlainText(row)).then((ok) => {
-                          if (!ok) return;
-                          setCopiedId(row.id);
-                          globalThis.setTimeout(() => setCopiedId((cur) => (cur === row.id ? null : cur)), 1400);
-                        })
-                      }
+                      onClick={() => void copySingleRow(row)}
                     >
                       {copiedId === row.id ? (
                         <Check size={11} aria-hidden="true" />
@@ -479,10 +518,10 @@ export function LogViewer({
                     </button>
                   </div>
                 </div>
-                {row.mergedEntries.length > 1 && isExpanded && (
+                {isExpandable && isExpanded && (
                   <div className="log-expanded-group" role="region" aria-label="Collapsed log occurrences">
-                    {row.mergedEntries.map((sub, i) => (
-                      <div className="log-expanded-item" key={`${sub.id}-${i}`}>
+                    {row.mergedEntries.map((sub, idx) => (
+                      <div className="log-expanded-item" key={`${sub.id}-${idx}`}>
                         <time>{formatLogTime(sub.timestamp)}</time>
                         <span className="log-expanded-rank">{sub.rank ?? "—"}</span>
                         <code>{sub.plainText}</code>
@@ -519,16 +558,7 @@ export function LogViewer({
           )}
         </div>
         {showJumpButton && (
-          <button
-            type="button"
-            className="log-jump-bottom"
-            onClick={() => {
-              if (!streamRef.current) return;
-              pinnedRef.current = true;
-              streamRef.current.scrollTop = streamRef.current.scrollHeight;
-              setShowJumpButton(false);
-            }}
-          >
+          <button type="button" className="log-jump-bottom" onClick={jumpToBottom}>
             <ArrowDownToLine size={12} aria-hidden="true" />
             Jump to latest
           </button>
@@ -542,7 +572,7 @@ export function LogViewer({
             <>
               {" "}
               · <strong className="log-footer-em">{collapsedCount.toLocaleString()}</strong> duplicates/bars folded from{" "}
-              {rankFiltered.length.toLocaleString()} raw
+              {rawInScope.toLocaleString()} raw
             </>
           )}
         </span>

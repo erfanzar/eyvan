@@ -3,19 +3,20 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { Copy, LoaderCircle } from "lucide-react";
+import { Copy, LoaderCircle, X } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 
-import { useCopyFeedback } from "../lib/clipboard";
+import { copyTextToClipboard } from "../lib/clipboard";
 import { errorMessage } from "../lib/errorDiagnostics";
+import { useModalAccessibility } from "../lib/useModalAccessibility";
 import type { AttachmentInput, AttachmentJob, AttachmentPlan, DiscoveredTpus } from "../types";
-import { Field, FormError, ModalShell } from "./ui";
 
 export interface AttachmentClient {
   planAttachment: (input: AttachmentInput, signal?: AbortSignal) => Promise<AttachmentPlan>;
   startAttachment: (input: AttachmentInput) => Promise<AttachmentJob>;
   getAttachment: (id: string, signal?: AbortSignal) => Promise<AttachmentJob>;
   listAttachments: (signal?: AbortSignal) => Promise<AttachmentJob[]>;
+  /** Every TPU the plane owner's GCP account can see; absent on clients that predate discovery. */
   listDiscoveredTpus?: (signal?: AbortSignal) => Promise<DiscoveredTpus>;
 }
 
@@ -24,92 +25,127 @@ interface AddTpuModalProps {
   client: AttachmentClient;
   onClose: () => void;
   onConnected: () => Promise<void>;
+  /** Pre-fills the form, for example from a discovered TPU's Connect button. */
   initial?: AttachmentInput | null;
 }
 
 const ATTACH_FALLBACK = "Unable to attach this machine.";
-const EMPTY_FIELDS = { target: "", fleet: "", advanced: false, project: "", zone: "" };
 
+/** Attach existing hardware through the local plane, not from the browser. */
 export function AddTpuModal({ open, client, onClose, onConnected, initial = null }: AddTpuModalProps) {
   const connectedRef = useRef(onConnected);
-  connectedRef.current = onConnected;
-  const [f, setF] = useState(EMPTY_FIELDS);
+  const [target, setTarget] = useState("");
+  const [fleet, setFleet] = useState("");
+  const [advanced, setAdvanced] = useState(false);
+  const [project, setProject] = useState("");
+  const [zone, setZone] = useState("");
   const [plan, setPlan] = useState<AttachmentPlan | null>(null);
   const [job, setJob] = useState<AttachmentJob | null>(null);
   const [recent, setRecent] = useState<AttachmentJob[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [connectionWarning, setConnectionWarning] = useState<string | null>(null);
-  const { copiedKey, copy, reset: resetCopy } = useCopyFeedback(1800);
+  const [copied, setCopied] = useState(false);
   const progressLogRef = useRef<HTMLPreElement | null>(null);
-
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dialog = useModalAccessibility(open, onClose, busy);
   const running = job?.status === "running";
   const input: AttachmentInput = {
-    target: f.target.trim(),
-    kind: f.advanced ? "tpu" : "ssh",
-    fleet: f.fleet.trim() || null,
-    project: f.advanced ? f.project.trim() || null : null,
-    zone: f.advanced ? f.zone.trim() || null : null,
+    target: target.trim(),
+    kind: advanced ? "tpu" : "ssh",
+    fleet: fleet.trim() || null,
+    project: advanced ? project.trim() || null : null,
+    zone: advanced ? zone.trim() || null : null,
   };
 
   useEffect(() => {
+    connectedRef.current = onConnected;
+  }, [onConnected]);
+
+  useEffect(() => {
     if (!open) {
-      setF(EMPTY_FIELDS);
+      // The dialog stays mounted while closed. Clearing on close (not on the
+      // next open) means a plain "Add TPU" never renders even one frame of the
+      // last discovered TPU's fields. A still-running job is recovered from
+      // listAttachments when the dialog opens again.
+      setTarget("");
+      setAdvanced(false);
+      setProject("");
+      setZone("");
+      setFleet("");
       setPlan(null);
       setError(null);
       setJob(null);
-      resetCopy();
+      setCopied(false);
       return;
     }
     if (!initial) return;
-    setF({
-      target: initial.target,
-      advanced: initial.kind === "tpu",
-      project: initial.project ?? "",
-      zone: initial.zone ?? "",
-      fleet: initial.fleet ?? "",
-    });
+    setTarget(initial.target);
+    setAdvanced(initial.kind === "tpu");
+    setProject(initial.project ?? "");
+    setZone(initial.zone ?? "");
+    setFleet(initial.fleet ?? "");
     setPlan(null);
     setError(null);
-    const ctrl = new AbortController();
+    // Opened from a discovered TPU, every field is already known: load the
+    // read-only preview at once instead of leaving Connect disabled behind a
+    // Preview click nobody can tell is required.
+    const controller = new AbortController();
     setBusy(true);
     client
-      .planAttachment(initial, ctrl.signal)
-      .then((next) => !ctrl.signal.aborted && setPlan(next))
-      .catch((err: unknown) => !ctrl.signal.aborted && setError(errorMessage(err, ATTACH_FALLBACK)))
-      .finally(() => !ctrl.signal.aborted && setBusy(false));
+      .planAttachment(initial, controller.signal)
+      .then((next) => {
+        if (!controller.signal.aborted) setPlan(next);
+      })
+      .catch((failure: unknown) => {
+        if (!controller.signal.aborted) setError(errorMessage(failure, ATTACH_FALLBACK));
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setBusy(false);
+      });
     return () => {
-      ctrl.abort();
+      controller.abort();
       setBusy(false);
     };
-  }, [client, initial, open, resetCopy]);
-
-  useEffect(() => {
-    if (!open) return;
-    const ctrl = new AbortController();
-    client
-      .listAttachments(ctrl.signal)
-      .then((jobs) => {
-        if (ctrl.signal.aborted) return;
-        setRecent(jobs);
-        if (!initial) setJob((cur) => cur ?? jobs.find((c) => c.status === "running") ?? null);
-      })
-      .catch((err: unknown) => !ctrl.signal.aborted && setError(errorMessage(err, ATTACH_FALLBACK)));
-    return () => ctrl.abort();
   }, [client, initial, open]);
 
   useEffect(() => {
-    if (progressLogRef.current) progressLogRef.current.scrollTop = progressLogRef.current.scrollHeight;
+    if (!open) return;
+    const controller = new AbortController();
+    client
+      .listAttachments(controller.signal)
+      .then((jobs) => {
+        if (controller.signal.aborted) return;
+        setRecent(jobs);
+        if (!initial) {
+          setJob((current) => current ?? jobs.find((candidate) => candidate.status === "running") ?? null);
+        }
+      })
+      .catch((failure: unknown) => {
+        if (!controller.signal.aborted) setError(errorMessage(failure, ATTACH_FALLBACK));
+      });
+    return () => controller.abort();
+  }, [client, initial, open]);
+
+  useEffect(() => {
+    const el = progressLogRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
   }, [job?.progress.length]);
 
   useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) globalThis.clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!job || job.status !== "running") return;
-    const ctrl = new AbortController();
+    const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       try {
-        const next = await client.getAttachment(job.id, ctrl.signal);
-        if (ctrl.signal.aborted) return;
+        const next = await client.getAttachment(job.id, controller.signal);
+        if (controller.signal.aborted) return;
         setJob(next);
         setConnectionWarning(null);
         if (next.status === "succeeded") {
@@ -119,40 +155,40 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
         }
         if (next.status !== "running") return;
       } catch {
-        if (ctrl.signal.aborted) return;
+        if (controller.signal.aborted) return;
         setConnectionWarning(
           "Waiting for the local plane to reconnect. The attachment keeps running if the plane restarts.",
         );
       }
-      if (!ctrl.signal.aborted) timer = globalThis.setTimeout(() => void poll(), 1500);
+      if (!controller.signal.aborted) timer = globalThis.setTimeout(() => void poll(), 1500);
     };
     timer = globalThis.setTimeout(() => void poll(), 1500);
     return () => {
-      ctrl.abort();
+      controller.abort();
       globalThis.clearTimeout(timer);
     };
   }, [client, job?.id, job?.status]);
 
-  const setField = <K extends keyof typeof f>(k: K, v: (typeof f)[K]) => {
-    setF((cur) => ({ ...cur, [k]: v }));
+  if (!open) return null;
+
+  const edit = (update: () => void) => {
+    update();
     setPlan(null);
     setError(null);
   };
-
-  const preview = async (e: FormEvent) => {
-    e.preventDefault();
+  const preview = async (event: FormEvent) => {
+    event.preventDefault();
     setBusy(true);
     setError(null);
     setPlan(null);
     try {
       setPlan(await client.planAttachment(input));
-    } catch (err) {
-      setError(errorMessage(err, ATTACH_FALLBACK));
+    } catch (failure) {
+      setError(errorMessage(failure, ATTACH_FALLBACK));
     } finally {
       setBusy(false);
     }
   };
-
   const connect = async () => {
     setBusy(true);
     setError(null);
@@ -160,224 +196,275 @@ export function AddTpuModal({ open, client, onClose, onConnected, initial = null
       const next = await client.startAttachment(input);
       setJob(next);
       if (next.status === "succeeded") await connectedRef.current();
-    } catch (err) {
+    } catch (failure) {
+      // A restart may lose only the POST response, not the detached job. Do
+      // not retry a mutation blindly: recover the newest matching job instead.
       try {
         const jobs = await client.listAttachments();
         setRecent(jobs);
-        const recovered = jobs.find((c) => c.target === input.target && c.status === "running");
+        const recovered = jobs.find((candidate) => candidate.target === input.target && candidate.status === "running");
         if (recovered) setJob(recovered);
-        else setError(`${errorMessage(err, ATTACH_FALLBACK)} Check recent attachments before trying again.`);
+        else setError(`${errorMessage(failure, ATTACH_FALLBACK)} Check recent attachments before trying again.`);
       } catch {
-        setError(`${errorMessage(err, ATTACH_FALLBACK)} Reopen Add TPU after the plane reconnects to recover the job.`);
+        setError(
+          `${errorMessage(failure, ATTACH_FALLBACK)} Reopen Add TPU after the plane reconnects to recover the job.`,
+        );
       }
     } finally {
       setBusy(false);
     }
   };
-
   const snippet = job?.result ? `init(fleet=${JSON.stringify(job.result.fleet)})` : "";
-  const previewFacts = plan
-    ? [
-        ["Shape", plan.summary.shape ?? "Unknown"],
-        ["Hosts", String(plan.summary.hosts)],
-        ["Capacity class", plan.summary.capacity_class ?? "Unknown"],
-        ["Endpoint mode", plan.summary.endpoint_mode ?? "Unknown"],
-      ]
-    : [];
 
   return (
-    <ModalShell
-      open={open}
-      onClose={onClose}
-      busy={busy}
-      className="modal attachment-modal"
-      scrimLabel="Close Add TPU dialog"
-      closeLabel="Close dialog"
-      title="Add TPU"
-      subtitle="Attach an existing TPU VM or SSH host from your local plane. No hardware is created."
-      onSubmit={(e) => void preview(e)}
-      footer={
-        <>
-          <button className="button button-secondary" type="button" onClick={onClose} disabled={busy}>
-            Close
-          </button>
-          {!job && (
-            <>
-              <button className="button button-secondary" type="submit" disabled={busy || !f.target.trim()}>
-                {busy && <LoaderCircle className="spin" size={14} />}Preview
-              </button>
-              <button
-                className="button button-primary"
-                type="button"
-                onClick={() => void connect()}
-                disabled={busy || !f.target.trim()}
-              >
-                Connect
-              </button>
-            </>
-          )}
-          {job && !running && (
-            <button
-              className="button button-secondary"
-              type="button"
-              onClick={() => {
-                setJob(null);
-                setPlan(null);
-                setError(null);
-                resetCopy();
-              }}
-            >
-              Attach another
-            </button>
-          )}
-        </>
-      }
-    >
-      <p className="muted">
-        Requires a local loopback development plane and fleet-admin access. Connect may install workers, open tunnels
-        and restart the local plane/agent.
-      </p>
-      <FormError error={error} />
-      {!job && (
-        <>
-          <div className="form-grid form-grid-two">
-            <Field label={f.advanced ? "TPU name" : "SSH host or IP"} className="field field-wide">
-              <input
-                value={f.target}
-                placeholder={f.advanced ? "existing-tpu-vm" : "user@203.0.113.20 or 203.0.113.20"}
-                onChange={(e) => setField("target", e.target.value)}
-                required
-                disabled={busy}
-                autoComplete="off"
-                spellCheck={false}
-              />
-            </Field>
-            <Field label="Fleet name (optional)" className="field field-wide">
-              <input
-                value={f.fleet}
-                onChange={(e) => setField("fleet", e.target.value)}
-                disabled={busy}
-                placeholder="Chosen automatically when empty"
-              />
-            </Field>
+    <div className="modal-layer" role="presentation">
+      <button
+        className="modal-scrim"
+        type="button"
+        onClick={onClose}
+        disabled={busy}
+        aria-label="Close Add TPU dialog"
+      />
+      <div
+        className="modal attachment-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="add-tpu-title"
+        ref={dialog}
+      >
+        <div className="modal-header">
+          <div>
+            <h2 id="add-tpu-title">Add TPU</h2>
+            <p>Attach an existing TPU VM or SSH host from your local plane. No hardware is created.</p>
           </div>
-          <label className="attachment-advanced">
-            <input
-              type="checkbox"
-              checked={f.advanced}
-              disabled={busy}
-              onChange={(e) => setField("advanced", e.target.checked)}
-            />
-            Advanced: TPU name + project + zone
-          </label>
-          {f.advanced && (
-            <div className="form-grid form-grid-two">
-              <Field label="GCP project">
-                <input value={f.project} onChange={(e) => setField("project", e.target.value)} disabled={busy} />
-              </Field>
-              <Field label="Zone">
-                <input
-                  value={f.zone}
-                  placeholder="us-east5-a"
-                  onChange={(e) => setField("zone", e.target.value)}
-                  disabled={busy}
-                />
-              </Field>
-            </div>
-          )}
-        </>
-      )}
-      {plan && !job && (
-        <section className="attachment-preview" aria-label="Attachment preview">
-          <h3>{plan.fleet}</h3>
-          <dl className="attachment-facts">
-            {previewFacts.map(([label, value]) => (
-              <div key={label}>
-                <dt>{label}</dt>
-                <dd>{value}</dd>
-              </div>
-            ))}
-          </dl>
-          <ol className="attachment-steps">
-            {plan.actions.map((action, i) => (
-              <li key={`${i}-${action.step}`}>
-                <span className="monospace">{action.step}</span>
-                <span>{action.summary}</span>
-                <small>{action.mutates ? "change" : "read"}</small>
-              </li>
-            ))}
-          </ol>
-          {plan.limitations.map((l, i) => (
-            <p className="muted" key={i}>
-              {l}
+          <button className="icon-button" type="button" onClick={onClose} disabled={busy} aria-label="Close dialog">
+            <X size={18} />
+          </button>
+        </div>
+        <form onSubmit={(event) => void preview(event)}>
+          <div className="modal-body">
+            <p className="muted">
+              Requires a local loopback development plane and fleet-admin access. Connect may install workers, open
+              tunnels and restart the local plane/agent.
             </p>
-          ))}
-        </section>
-      )}
-      {job && (
-        <section aria-label="Attachment progress">
-          <p role="status">
-            {running ? "Connecting" : job.status === "succeeded" ? "Connected" : "Connection failed"} · {job.target}
-          </p>
-          <pre
-            ref={progressLogRef}
-            className="attachment-progress"
-            role="log"
-            aria-live="polite"
-            aria-label="Connection log"
-          >
-            {job.progress.join("\n") || "Waiting for the attachment runner…"}
-          </pre>
-          <FormError error={job.error} />
-          {job.status === "succeeded" && job.result && (
-            <div className="attachment-success">
-              <p>{job.result.ready ? "Fleet is ready." : "Fleet registered; readiness is not yet confirmed."}</p>
-              <div className="attachment-snippet">
-                <code>{snippet}</code>
-                <button
-                  className="button button-secondary"
-                  type="button"
-                  aria-label="Copy init snippet"
-                  onClick={() =>
-                    void copy(snippet).then(
-                      (ok) => !ok && setError("Could not copy. Select the snippet to copy it manually."),
-                    )
-                  }
-                >
-                  <Copy size={14} />
-                  {copiedKey ? "Copied" : "Copy"}
-                </button>
+            {error && (
+              <div className="form-error" role="alert">
+                {error}
               </div>
-              {job.result.limitations.map((l, i) => (
-                <p key={i}>{l}</p>
-              ))}
-            </div>
-          )}
-        </section>
-      )}
-      {connectionWarning && <p role="status">{connectionWarning}</p>}
-      {running && (
-        <p className="muted">
-          You can close this dialog. The job continues on the plane&apos;s machine and can be reopened here.
-        </p>
-      )}
-      {!job && recent.length > 0 && (
-        <section aria-label="Recent attachments">
-          <h3>Recent attachments</h3>
-          {recent.map((c) => (
-            <button className="button button-ghost" type="button" key={c.id} onClick={() => setJob(c)}>
-              {c.target} · {c.status}
+            )}
+            {!job && (
+              <>
+                <div className="form-grid form-grid-two">
+                  <label className="field field-wide">
+                    <span>{advanced ? "TPU name" : "SSH host or IP"}</span>
+                    <input
+                      value={target}
+                      placeholder={advanced ? "existing-tpu-vm" : "user@203.0.113.20 or 203.0.113.20"}
+                      onChange={(event) => edit(() => setTarget(event.target.value))}
+                      required
+                      disabled={busy}
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                  </label>
+                  <label className="field field-wide">
+                    <span>Fleet name (optional)</span>
+                    <input
+                      value={fleet}
+                      onChange={(event) => edit(() => setFleet(event.target.value))}
+                      disabled={busy}
+                      placeholder="Chosen automatically when empty"
+                    />
+                  </label>
+                </div>
+                <label className="attachment-advanced">
+                  <input
+                    type="checkbox"
+                    checked={advanced}
+                    disabled={busy}
+                    onChange={(event) =>
+                      edit(() => {
+                        setAdvanced(event.target.checked);
+                      })
+                    }
+                  />
+                  Advanced: TPU name + project + zone
+                </label>
+                {advanced && (
+                  <div className="form-grid form-grid-two">
+                    <label className="field">
+                      <span>GCP project</span>
+                      <input
+                        value={project}
+                        onChange={(event) => edit(() => setProject(event.target.value))}
+                        disabled={busy}
+                      />
+                    </label>
+                    <label className="field">
+                      <span>Zone</span>
+                      <input
+                        value={zone}
+                        placeholder="us-east5-a"
+                        onChange={(event) => edit(() => setZone(event.target.value))}
+                        disabled={busy}
+                      />
+                    </label>
+                  </div>
+                )}
+              </>
+            )}
+            {plan && !job && (
+              <section className="attachment-preview" aria-label="Attachment preview">
+                <h3>{plan.fleet}</h3>
+                <dl className="attachment-facts">
+                  <div>
+                    <dt>Shape</dt>
+                    <dd>{plan.summary.shape ?? "Unknown"}</dd>
+                  </div>
+                  <div>
+                    <dt>Hosts</dt>
+                    <dd>{plan.summary.hosts}</dd>
+                  </div>
+                  <div>
+                    <dt>Capacity class</dt>
+                    <dd>{plan.summary.capacity_class ?? "Unknown"}</dd>
+                  </div>
+                  <div>
+                    <dt>Endpoint mode</dt>
+                    <dd>{plan.summary.endpoint_mode ?? "Unknown"}</dd>
+                  </div>
+                </dl>
+                <ol className="attachment-steps">
+                  {plan.actions.map((action, index) => (
+                    <li key={`${index}-${action.step}`}>
+                      <span className="monospace">{action.step}</span>
+                      <span>{action.summary}</span>
+                      <small>{action.mutates ? "change" : "read"}</small>
+                    </li>
+                  ))}
+                </ol>
+                {plan.limitations.map((limitation, index) => (
+                  <p className="muted" key={index}>
+                    {limitation}
+                  </p>
+                ))}
+              </section>
+            )}
+            {job && (
+              <section aria-label="Attachment progress">
+                <p role="status">
+                  {running ? "Connecting" : job.status === "succeeded" ? "Connected" : "Connection failed"} ·{" "}
+                  {job.target}
+                </p>
+                <pre
+                  ref={progressLogRef}
+                  className="attachment-progress"
+                  role="log"
+                  aria-live="polite"
+                  aria-label="Connection log"
+                >
+                  {job.progress.join("\n") || "Waiting for the attachment runner…"}
+                </pre>
+                {job.error && (
+                  <div className="form-error" role="alert">
+                    {job.error}
+                  </div>
+                )}
+                {job.status === "succeeded" && job.result && (
+                  <div className="attachment-success">
+                    <p>{job.result.ready ? "Fleet is ready." : "Fleet registered; readiness is not yet confirmed."}</p>
+                    <div className="attachment-snippet">
+                      <code>{snippet}</code>
+                      <button
+                        className="button button-secondary"
+                        type="button"
+                        aria-label="Copy init snippet"
+                        onClick={() => {
+                          void copyTextToClipboard(snippet).then((ok) => {
+                            if (ok) {
+                              setCopied(true);
+                              if (copyTimerRef.current) globalThis.clearTimeout(copyTimerRef.current);
+                              copyTimerRef.current = globalThis.setTimeout(() => setCopied(false), 1800);
+                            } else setError("Could not copy. Select the snippet to copy it manually.");
+                          });
+                        }}
+                      >
+                        <Copy size={14} />
+                        {copied ? "Copied" : "Copy"}
+                      </button>
+                    </div>
+                    {job.result.limitations.map((limitation, index) => (
+                      <p key={index}>{limitation}</p>
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
+            {connectionWarning && <p role="status">{connectionWarning}</p>}
+            {running && (
+              <p className="muted">
+                You can close this dialog. The job continues on the plane's machine and can be reopened here.
+              </p>
+            )}
+            {!job && recent.length > 0 && (
+              <section aria-label="Recent attachments">
+                <h3>Recent attachments</h3>
+                {recent.map((candidate) => (
+                  <button
+                    className="button button-ghost"
+                    type="button"
+                    key={candidate.id}
+                    onClick={() => setJob(candidate)}
+                  >
+                    {candidate.target} · {candidate.status}
+                  </button>
+                ))}
+              </section>
+            )}
+            {!job && !plan && !error && (
+              <p className="muted" role="note">
+                {busy
+                  ? "Loading the read-only preview…"
+                  : "Preview is optional: it lists what Connect will change without changing anything."}
+              </p>
+            )}
+          </div>
+          <div className="modal-footer">
+            <button className="button button-secondary" type="button" onClick={onClose} disabled={busy}>
+              Close
             </button>
-          ))}
-        </section>
-      )}
-      {!job && !plan && !error && (
-        <p className="muted" role="note">
-          {busy
-            ? "Loading the read-only preview…"
-            : "Preview is optional: it lists what Connect will change without changing anything."}
-        </p>
-      )}
-    </ModalShell>
+            {!job && (
+              <>
+                <button className="button button-secondary" type="submit" disabled={busy || !target.trim()}>
+                  {busy && <LoaderCircle className="spin" size={14} />}Preview
+                </button>
+                <button
+                  className="button button-primary"
+                  type="button"
+                  onClick={() => void connect()}
+                  disabled={busy || !target.trim()}
+                >
+                  Connect
+                </button>
+              </>
+            )}
+            {job && !running && (
+              <button
+                className="button button-secondary"
+                type="button"
+                onClick={() => {
+                  setJob(null);
+                  setPlan(null);
+                  setError(null);
+                  setCopied(false);
+                }}
+              >
+                Attach another
+              </button>
+            )}
+          </div>
+        </form>
+      </div>
+    </div>
   );
 }

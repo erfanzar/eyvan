@@ -4,7 +4,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { Code2, GitCompareArrows, Layers, LoaderCircle, Package } from "lucide-react";
-import { useMemo } from "react";
 
 import type {
   WorkflowDiffResponse,
@@ -36,53 +35,69 @@ function fmtVal(val: unknown): string {
   }
 }
 
-const repoSpec = (rec: Record<string, unknown> | null | undefined, fallback: string) =>
-  rec?.repo
-    ? `${String(rec.repo)}@${String(rec.resolved_commit ?? rec.ref ?? "main")}`
-    : String(rec?.package_spec ?? fallback);
-
 function normalizePackageDiffs(entries: WorkflowPackageDiffEntry[]): WorkflowSemanticChange[] {
-  return entries.flatMap((pkg): WorkflowSemanticChange[] => {
-    const base = pkg.label || pkg.id;
-    if (pkg.kind === "added") return [{ path: base, kind: "added", after: repoSpec(pkg.after, pkg.label) }];
-    if (pkg.kind === "removed") return [{ path: base, kind: "removed", before: repoSpec(pkg.before, pkg.label) }];
-    if (pkg.changed_fields.length > 0) {
-      return pkg.changed_fields.map((field) => ({
-        path: `${base}.${field}`,
-        kind: "changed",
-        before: pkg.before?.[field],
-        after: pkg.after?.[field],
-      }));
+  const rows: WorkflowSemanticChange[] = [];
+  for (const pkg of entries) {
+    if (pkg.kind === "added") {
+      const repoRef = pkg.after?.repo
+        ? `${String(pkg.after.repo)}@${String(pkg.after.resolved_commit ?? pkg.after.ref ?? "main")}`
+        : String(pkg.after?.package_spec ?? pkg.label);
+      rows.push({ path: pkg.label || pkg.id, kind: "added", after: repoRef });
+    } else if (pkg.kind === "removed") {
+      const repoRef = pkg.before?.repo
+        ? `${String(pkg.before.repo)}@${String(pkg.before.resolved_commit ?? pkg.before.ref ?? "main")}`
+        : String(pkg.before?.package_spec ?? pkg.label);
+      rows.push({ path: pkg.label || pkg.id, kind: "removed", before: repoRef });
+    } else if (pkg.changed_fields.length > 0) {
+      for (const field of pkg.changed_fields) {
+        rows.push({
+          path: `${pkg.label || pkg.id}.${field}`,
+          kind: "changed",
+          before: pkg.before?.[field],
+          after: pkg.after?.[field],
+        });
+      }
+    } else {
+      rows.push({ path: pkg.label || pkg.id, kind: "changed", before: pkg.before, after: pkg.after });
     }
-    return [{ path: base, kind: "changed", before: pkg.before, after: pkg.after }];
-  });
+  }
+  return rows;
 }
 
 function normalizeHookDiffs(entries: WorkflowHookDiffEntry[]): WorkflowSemanticChange[] {
-  return entries.flatMap((hook): WorkflowSemanticChange[] => {
-    const base = hook.label || hook.id;
-    const named = `${base} (${hook.target ?? "hook"})`;
-    if (hook.kind === "added") return [{ path: named, kind: "added", after: hook.after?.entrypoint ?? hook.after }];
-    if (hook.kind === "removed") {
-      return [{ path: named, kind: "removed", before: hook.before?.entrypoint ?? hook.before }];
-    }
-    if (hook.input_changes.length > 0) {
-      return hook.input_changes.map((inp) => ({
-        path: `${base}.inputs.${inp.name}`,
-        kind: inp.kind,
-        before: inp.before,
-        after: inp.after,
-      }));
-    }
-    return [
-      {
-        path: named,
+  const rows: WorkflowSemanticChange[] = [];
+  for (const hook of entries) {
+    if (hook.kind === "added") {
+      rows.push({
+        path: `${hook.label || hook.id} (${hook.target ?? "hook"})`,
+        kind: "added",
+        after: hook.after?.entrypoint ?? hook.after,
+      });
+    } else if (hook.kind === "removed") {
+      rows.push({
+        path: `${hook.label || hook.id} (${hook.target ?? "hook"})`,
+        kind: "removed",
+        before: hook.before?.entrypoint ?? hook.before,
+      });
+    } else if (hook.input_changes.length > 0) {
+      for (const inp of hook.input_changes) {
+        rows.push({
+          path: `${hook.label || hook.id}.inputs.${inp.name}`,
+          kind: inp.kind,
+          before: inp.before,
+          after: inp.after,
+        });
+      }
+    } else {
+      rows.push({
+        path: `${hook.label || hook.id} (${hook.target ?? "hook"})`,
         kind: "changed",
         before: hook.before?.entrypoint ?? hook.before,
         after: hook.after?.entrypoint ?? hook.after,
-      },
-    ];
-  });
+      });
+    }
+  }
+  return rows;
 }
 
 function ChangeGroup({
@@ -123,17 +138,6 @@ function ChangeGroup({
   );
 }
 
-const udiffLineClass = (line: string) =>
-  line.startsWith("+++") || line.startsWith("---")
-    ? "wf-udiff-meta"
-    : line.startsWith("@@")
-      ? "wf-udiff-hunk"
-      : line.startsWith("+")
-        ? "wf-udiff-add"
-        : line.startsWith("-")
-          ? "wf-udiff-del"
-          : "wf-udiff-ctx";
-
 export function WorkflowDiffView({
   diff,
   loading = false,
@@ -143,18 +147,13 @@ export function WorkflowDiffView({
   selection,
   onChangeSelection,
 }: WorkflowDiffViewProps) {
-  const sorted = useMemo(() => [...revisions].sort((a, b) => a.version - b.version), [revisions]);
-  const { packageRows, hookRows, configRows } = useMemo(
-    () =>
-      diff
-        ? {
-            packageRows: normalizePackageDiffs(diff.packages_diff),
-            hookRows: normalizeHookDiffs(diff.hooks_diff),
-            configRows: diff.semantic_changes.filter((c) => c.category !== "packages" && c.category !== "hooks"),
-          }
-        : { packageRows: [], hookRows: [], configRows: [] },
-    [diff],
-  );
+  const sorted = [...revisions].sort((a, b) => a.version - b.version);
+
+  const packageRows = diff ? normalizePackageDiffs(diff.packages_diff) : [];
+  const hookRows = diff ? normalizeHookDiffs(diff.hooks_diff) : [];
+  const configRows = diff
+    ? diff.semantic_changes.filter((c) => c.category !== "packages" && c.category !== "hooks")
+    : [];
   const totalSemantic = packageRows.length + hookRows.length + configRows.length;
 
   return (
@@ -239,6 +238,7 @@ export function WorkflowDiffView({
           <LoaderCircle size={14} className="spin" aria-hidden="true" /> Computing diff…
         </div>
       )}
+
       {error && (
         <div className="form-error wf-diff-pad" role="alert">
           {error}
@@ -266,12 +266,24 @@ export function WorkflowDiffView({
             <h3>Unified YAML Diff</h3>
             {diff.yaml_unified_diff.trim() ? (
               <pre className="wf-unified-diff" aria-label="Unified YAML diff">
-                {diff.yaml_unified_diff.split("\n").map((line, idx) => (
-                  <span key={idx} className={`wf-udiff-line ${udiffLineClass(line)}`}>
-                    {line}
-                    {"\n"}
-                  </span>
-                ))}
+                {diff.yaml_unified_diff.split("\n").map((line, idx) => {
+                  const cls =
+                    line.startsWith("+++") || line.startsWith("---")
+                      ? "wf-udiff-meta"
+                      : line.startsWith("@@")
+                        ? "wf-udiff-hunk"
+                        : line.startsWith("+")
+                          ? "wf-udiff-add"
+                          : line.startsWith("-")
+                            ? "wf-udiff-del"
+                            : "wf-udiff-ctx";
+                  return (
+                    <span key={idx} className={`wf-udiff-line ${cls}`}>
+                      {line}
+                      {"\n"}
+                    </span>
+                  );
+                })}
               </pre>
             ) : (
               <p className="field-hint">YAML documents are identical.</p>

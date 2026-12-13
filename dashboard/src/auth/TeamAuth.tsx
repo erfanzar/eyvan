@@ -6,12 +6,17 @@
 import { AlertTriangle, LoaderCircle, LogIn, UserPlus } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 
-import { Field } from "../components/ui";
 import { errorMessage } from "../lib/errorDiagnostics";
 import { acceptTeamInvite, previewTeamInvite, teamLogin } from "./oidc";
 
+/** The hash an invite link opens: `#/accept-invite/<token>`. */
 export const ACCEPT_INVITE_PREFIX = "#/accept-invite/";
 
+/**
+ * Read an invite token out of the address bar and strip it, so it does not
+ * linger in history, a copied URL or a screenshot. Returns undefined when the
+ * page was not opened from an invite link.
+ */
 export function takeInviteTokenFromLocation(): string | undefined {
   const hash = globalThis.location?.hash ?? "";
   if (!hash.startsWith(ACCEPT_INVITE_PREFIX)) return undefined;
@@ -20,7 +25,14 @@ export function takeInviteTokenFromLocation(): string | undefined {
   return token || undefined;
 }
 
-export function TeamLoginScreen({ notice, onOidcSignIn }: { notice?: string | null; onOidcSignIn?: () => void }) {
+export function TeamLoginScreen({
+  notice,
+  onOidcSignIn,
+}: {
+  notice?: string | null;
+  /** Set when the plane also names an identity provider: offer it beside the password form. */
+  onOidcSignIn?: () => void;
+}) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
@@ -40,7 +52,7 @@ export function TeamLoginScreen({ notice, onOidcSignIn }: { notice?: string | nu
 
   return (
     <main className="auth-screen">
-      <form className="auth-panel team-auth-form" onSubmit={(e) => void submit(e)} aria-label="Sign in">
+      <form className="auth-panel team-auth-form" onSubmit={(event) => void submit(event)} aria-label="Sign in">
         <span className="brand-mark">
           <LogIn size={22} />
         </span>
@@ -51,28 +63,30 @@ export function TeamLoginScreen({ notice, onOidcSignIn }: { notice?: string | nu
             {error}
           </div>
         )}
-        <Field label="User name or email">
+        <label className="field">
+          <span>User name or email</span>
           <input
             type="text"
             autoCapitalize="none"
             spellCheck={false}
             autoComplete="username"
             value={email}
-            onChange={(e) => setEmail(e.target.value)}
+            onChange={(event) => setEmail(event.target.value)}
             required
             disabled={busy}
           />
-        </Field>
-        <Field label="Password">
+        </label>
+        <label className="field">
+          <span>Password</span>
           <input
             type="password"
             autoComplete="current-password"
             value={password}
-            onChange={(e) => setPassword(e.target.value)}
+            onChange={(event) => setPassword(event.target.value)}
             required
             disabled={busy}
           />
-        </Field>
+        </label>
         <button className="button button-primary" type="submit" disabled={busy || !email.trim() || !password}>
           {busy && <LoaderCircle className="spin" size={14} />}Sign in
         </button>
@@ -101,13 +115,18 @@ export function AcceptInviteScreen({ token, onCancel }: { token: string; onCance
   useEffect(() => {
     let cancelled = false;
     previewTeamInvite(token)
-      .then((value) => !cancelled && setInvite(value))
-      .catch((failure: unknown) => !cancelled && setLoadError(errorMessage(failure, "This invite could not be read")));
+      .then((value) => {
+        if (!cancelled) setInvite(value);
+      })
+      .catch((failure: unknown) => {
+        if (!cancelled) setLoadError(errorMessage(failure, "This invite could not be read"));
+      });
     return () => {
       cancelled = true;
     };
   }, [token]);
 
+  const mismatch = confirm.length > 0 && confirm !== password;
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     if (password !== confirm) return;
@@ -121,30 +140,37 @@ export function AcceptInviteScreen({ token, onCancel }: { token: string; onCance
     }
   };
 
-  if (loadError || !invite) {
+  if (loadError) {
     return (
       <main className="auth-screen">
-        <section className="auth-panel" role={loadError ? "alert" : "status"}>
+        <section className="auth-panel" role="alert">
           <span className="brand-mark">
-            {loadError ? <AlertTriangle size={22} /> : <LoaderCircle className="spin" size={22} />}
+            <AlertTriangle size={22} />
           </span>
-          <h1>{loadError ? "This invite cannot be used" : "Reading your invite"}</h1>
-          {loadError && (
-            <>
-              <p>{loadError}. Ask your admin for a new invite link.</p>
-              <button className="button button-secondary" type="button" onClick={onCancel}>
-                Go to sign-in
-              </button>
-            </>
-          )}
+          <h1>This invite cannot be used</h1>
+          <p>{loadError}. Ask your admin for a new invite link.</p>
+          <button className="button button-secondary" type="button" onClick={onCancel}>
+            Go to sign-in
+          </button>
         </section>
       </main>
     );
   }
-
+  if (!invite) {
+    return (
+      <main className="auth-screen">
+        <section className="auth-panel" role="status">
+          <span className="brand-mark">
+            <LoaderCircle className="spin" size={22} />
+          </span>
+          <h1>Reading your invite</h1>
+        </section>
+      </main>
+    );
+  }
   return (
     <main className="auth-screen">
-      <form className="auth-panel team-auth-form" onSubmit={(e) => void submit(e)} aria-label="Accept invite">
+      <form className="auth-panel team-auth-form" onSubmit={(event) => void submit(event)} aria-label="Accept invite">
         <span className="brand-mark">
           <UserPlus size={22} />
         </span>
@@ -157,31 +183,34 @@ export function AcceptInviteScreen({ token, onCancel }: { token: string; onCance
             {error}
           </div>
         )}
-        <Field label="Display name (optional)">
-          <input value={displayName} onChange={(e) => setDisplayName(e.target.value)} disabled={busy} />
-        </Field>
-        <Field label="Password">
+        <label className="field">
+          <span>Display name (optional)</span>
+          <input value={displayName} onChange={(event) => setDisplayName(event.target.value)} disabled={busy} />
+        </label>
+        <label className="field">
+          <span>Password</span>
           <input
             type="password"
             autoComplete="new-password"
             minLength={10}
             value={password}
-            onChange={(e) => setPassword(e.target.value)}
+            onChange={(event) => setPassword(event.target.value)}
             required
             disabled={busy}
           />
-        </Field>
-        <Field label="Confirm password">
+        </label>
+        <label className="field">
+          <span>Confirm password</span>
           <input
             type="password"
             autoComplete="new-password"
             value={confirm}
-            onChange={(e) => setConfirm(e.target.value)}
+            onChange={(event) => setConfirm(event.target.value)}
             required
             disabled={busy}
           />
-        </Field>
-        {confirm.length > 0 && confirm !== password && <p className="muted">The passwords do not match.</p>}
+        </label>
+        {mismatch && <p className="muted">The passwords do not match.</p>}
         <p className="muted">At least 10 characters.</p>
         <button
           className="button button-primary"

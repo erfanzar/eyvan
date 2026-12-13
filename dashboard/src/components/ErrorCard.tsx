@@ -36,8 +36,16 @@ export interface ErrorCardProps {
   className?: string;
 }
 
-const isParsedError = (v: ParsedError | Error | string): v is ParsedError =>
-  typeof v === "object" && v !== null && "code" in v && "badges" in v && "summary" in v && "raw" in v;
+function isParsedError(value: ParsedError | Error | string): value is ParsedError {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "code" in value &&
+    "badges" in value &&
+    "summary" in value &&
+    "raw" in value
+  );
+}
 
 export function ErrorCard({
   error,
@@ -65,20 +73,34 @@ export function ErrorCard({
   );
 
   const effectiveTone = tone ?? diagnostic.tone;
+  const effectiveTitle = title ?? diagnostic.title;
+  const effectiveSummary = summary ?? diagnostic.summary;
+  const effectiveRole = role ?? (effectiveTone === "info" ? "status" : "alert");
+
   const commands = useMemo<ErrorCardCommand[]>(() => {
-    const byCmd = new Map<string, ErrorCardCommand>();
-    const all = [...(diagnostic.command ? [{ command: diagnostic.command }] : []), ...(extraCommands ?? [])];
-    for (const item of all) {
-      const cmd = item.command.trim();
-      if (!cmd) continue;
-      const existing = byCmd.get(cmd);
-      if (!existing || (!existing.label && item.label)) byCmd.set(cmd, { label: item.label, command: cmd });
-    }
-    return [...byCmd.values()];
+    const list: ErrorCardCommand[] = [];
+    const indexByCommand = new Map<string, number>();
+    const add = (item: ErrorCardCommand) => {
+      const normalized = item.command.trim();
+      if (!normalized) return;
+      const existingIndex = indexByCommand.get(normalized);
+      if (existingIndex !== undefined) {
+        if (!list[existingIndex].label && item.label) {
+          list[existingIndex] = { label: item.label, command: normalized };
+        }
+        return;
+      }
+      indexByCommand.set(normalized, list.length);
+      list.push({ label: item.label, command: normalized });
+    };
+    if (diagnostic.command) add({ command: diagnostic.command });
+    for (const extra of extraCommands ?? []) add(extra);
+    return list;
   }, [diagnostic.command, extraCommands]);
 
   const handleCopy = async (key: string, value: string, label: string) => {
-    if (!(await copyTextToClipboard(value))) return;
+    const ok = await copyTextToClipboard(value);
+    if (!ok) return;
     setCopiedKey(key);
     onCopied?.(label);
     if (timerRef.current !== null) globalThis.clearTimeout(timerRef.current);
@@ -86,18 +108,19 @@ export function ErrorCard({
   };
 
   const Icon = effectiveTone === "info" ? Info : diagnostic.code === "permission_denied" ? ShieldAlert : AlertTriangle;
+
   return (
     <div
       className={`error-card error-card-${effectiveTone}${compact ? " error-card-compact" : ""}${className ? ` ${className}` : ""}`}
-      role={role ?? (effectiveTone === "info" ? "status" : "alert")}
+      role={effectiveRole}
     >
       <div className="error-card-head">
         <span className="error-card-icon" aria-hidden="true">
           <Icon size={15} />
         </span>
         <div className="error-card-heading">
-          <strong className="error-card-title">{title ?? diagnostic.title}</strong>
-          <p className="error-card-summary">{summary ?? diagnostic.summary}</p>
+          <strong className="error-card-title">{effectiveTitle}</strong>
+          <p className="error-card-summary">{effectiveSummary}</p>
         </div>
         {onDismiss && (
           <button
@@ -114,22 +137,22 @@ export function ErrorCard({
 
       {diagnostic.badges.length > 0 && (
         <div className="error-card-badges" aria-label="Error metadata">
-          {diagnostic.badges.map((b) => (
-            <span className="error-card-badge" key={`${b.label}:${b.value}`}>
-              <span className="error-card-badge-key">{b.label}</span>
-              <span className="error-card-badge-val monospace">{b.value}</span>
+          {diagnostic.badges.map((badge) => (
+            <span className="error-card-badge" key={`${badge.label}:${badge.value}`}>
+              <span className="error-card-badge-key">{badge.label}</span>
+              <span className="error-card-badge-val monospace">{badge.value}</span>
             </span>
           ))}
         </div>
       )}
 
-      {(diagnostic.remediation || commands.length > 0 || Boolean(actions?.length)) && (
+      {(diagnostic.remediation || commands.length > 0 || (actions && actions.length > 0)) && (
         <div className="error-card-remediation">
           {diagnostic.remediation && <p className="error-card-hint">{diagnostic.remediation}</p>}
           {commands.length > 0 && (
             <div className="error-card-commands">
-              {commands.map((item, i) => {
-                const key = `cmd-${i}`;
+              {commands.map((item, index) => {
+                const key = `cmd-${index}`;
                 const copied = copiedKey === key;
                 return (
                   <div className="error-card-command" key={item.command}>
@@ -151,15 +174,15 @@ export function ErrorCard({
           )}
           {actions && actions.length > 0 && (
             <div className="error-card-actions">
-              {actions.map((a) => (
+              {actions.map((action) => (
                 <button
-                  key={a.label}
+                  key={action.label}
                   type="button"
-                  className={`button button-${a.variant ?? "secondary"}`}
-                  disabled={a.disabled}
-                  onClick={a.onClick}
+                  className={`button button-${action.variant ?? "secondary"}`}
+                  disabled={action.disabled}
+                  onClick={action.onClick}
                 >
-                  {a.label}
+                  {action.label}
                 </button>
               ))}
             </div>

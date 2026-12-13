@@ -4,7 +4,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 export type PriorityBand = "production" | "interactive" | "batch";
+
 export type Severity = "info" | "success" | "warning" | "critical";
+
 export type SessionPermission =
   | "read"
   | "submit"
@@ -19,6 +21,7 @@ export interface EffectiveProjectScope {
   displayName: string;
   registered: boolean;
   enabled: boolean;
+  /** Server truth: false for disabled or registry-invalid scopes, true for legacy scopes. */
   acceptsNewWork: boolean;
   roles: string[];
   permissions: SessionPermission[];
@@ -64,7 +67,10 @@ export interface StorageRegionalBucket {
   location: string;
 }
 
-export interface StorageMonitoringBucket extends StorageRegionalBucket {
+export interface StorageMonitoringBucket {
+  bucket: string;
+  uri: string;
+  location: string;
   prefix: string;
 }
 
@@ -154,7 +160,11 @@ export interface ProjectRegisterInput {
 
 export interface DurableRoleGrant {
   subject: string;
-  grant: { role: string; org_id: string | null; project_id: string | null };
+  grant: {
+    role: string;
+    org_id: string | null;
+    project_id: string | null;
+  };
   expires_at?: string | null;
   reason?: string;
   granted_by?: string;
