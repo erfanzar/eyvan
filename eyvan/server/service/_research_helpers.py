@@ -3,75 +3,121 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 
-"""Pure, non-transactional helpers for budgeted research plans."""
+"""Pure, non-transactional helpers for budgeted research plans.
+
+Kept beside :mod:`eyvan.server.service._control_plane.research` so the
+transactional mixin stays bounded and reviewable without introducing cross-mixin
+dependencies. Every function here is transport-free and performs no repository
+mutations.
+"""
 
 from __future__ import annotations
 
 import secrets
 import typing as tp
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from pydantic import ValidationError
 
-from eyvan import records as rec
-from eyvan.server.service._control_plane.shared import build_audit_event
+from eyvan.records import (
+    MAX_RESEARCH_NOTE_CHARS,
+    MAX_RESEARCH_NOTES,
+    AuditEvent,
+    LeaseRecord,
+    ResearchBudget,
+    ResearchJob,
+    ResearchLoss,
+    ResearchNote,
+    ResearchPlanRecord,
+    ResearchSpend,
+    ResearchSubmission,
+    UserProgressReport,
+    WorkloadDefinition,
+    WorkloadRecord,
+)
 from eyvan.server.service.errors import InputError
 from eyvan.server.service.state import ACTIVE_LEASE_STATES, TERMINAL_WORKLOAD_STATES
 
+#: How far back a repeated note is recognised and not written again.
 _NOTE_DEDUPE_WINDOW = 20
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True)
 class ObservedResearchWorkload:
-    workload: rec.WorkloadRecord | None
+    """Latest observed state and conservative chip-hour spend of one submitted workload."""
+
+    workload: WorkloadRecord | None
     chip_hours: float
 
 
 def aware_utc(moment: datetime) -> datetime:
+    """Attach UTC when a datetime is naive; return aware datetimes unchanged."""
+
     return moment if moment.tzinfo is not None else moment.replace(tzinfo=UTC)
 
 
-def research_note(now: datetime, kind: str, text: str) -> rec.ResearchNote:
-    return rec.ResearchNote(t=now, kind=kind, text=text[: rec.MAX_RESEARCH_NOTE_CHARS])
+def read_view(repository: tp.Any) -> tp.AsyncContextManager[tp.Any]:
+    """A read that never queues behind a commit: the committed snapshot where the store offers one."""
+
+    snapshot = getattr(repository, "snapshot", None)
+    return tp.cast(tp.AsyncContextManager[tp.Any], snapshot() if snapshot is not None else repository.transaction())
 
 
-def fresh_research_notes(
-    existing: tp.Sequence[rec.ResearchNote], notes: tp.Sequence[rec.ResearchNote]
-) -> list[rec.ResearchNote]:
+def research_note(now: datetime, kind: str, text: str) -> ResearchNote:
+    """Create one bounded research-plan audit note."""
+
+    return ResearchNote(t=now, kind=kind, text=text[:MAX_RESEARCH_NOTE_CHARS])
+
+
+def fresh_research_notes(existing: tp.Sequence[ResearchNote], notes: tp.Sequence[ResearchNote]) -> list[ResearchNote]:
+    """Drop notes that repeat a recent one (same kind and text).
+
+    A step that keeps retrying (a deferred cancel, an unavailable store) would
+    otherwise add the same line every tick, rewrite the whole local document
+    each time and push the plan's real history out of its bounded note window.
+    """
+
     recent = {(item.kind, item.text) for item in existing[-_NOTE_DEDUPE_WINDOW:]}
-    fresh: list[rec.ResearchNote] = []
+    fresh: list[ResearchNote] = []
     for item in notes:
-        if (key := (item.kind, item.text)) not in recent:
-            recent.add(key)
+        if (item.kind, item.text) not in recent:
+            recent.add((item.kind, item.text))
             fresh.append(item)
     return fresh
 
 
 def brief_error(exc: BaseException) -> str:
+    """A short, input-free description of a validation or service error."""
+
     if isinstance(exc, ValidationError):
-        return "; ".join(
-            f"{'.'.join(str(p) for p in err['loc']) or 'value'}: {err['msg']}"
-            for err in exc.errors(include_input=False, include_url=False)[:3]
-        )[:500]
+        parts = [
+            f"{'.'.join(str(part) for part in error['loc']) or 'value'}: {error['msg']}"
+            for error in exc.errors(include_input=False, include_url=False)[:3]
+        ]
+        return "; ".join(parts)[:500]
     return str(exc)[:500]
 
 
 def research_plan_event(
     actor: str,
-    plan: rec.ResearchPlanRecord,
+    plan: ResearchPlanRecord,
     action: str,
     payload: dict[str, tp.Any] | None = None,
     *,
     previous: str | None,
-) -> rec.AuditEvent:
-    return build_audit_event(
+) -> AuditEvent:
+    """Construct one audit event for a research plan state or lifecycle change."""
+
+    return AuditEvent(
+        id=f"evt_{uuid.uuid4().hex}",
         actor=actor,
-        org_id=plan.org_id,
-        project_id=plan.project_id,
         entity_type="research_plan",
         entity_id=plan.id,
         action=action,
+        org_id=plan.org_id,
+        project_id=plan.project_id,
         previous_state=previous,
         new_state=plan.state,
         payload=payload or {},
@@ -79,34 +125,60 @@ def research_plan_event(
 
 
 def research_job(
-    raw: object, *, round_index: int, allowed_secret_mounts: tp.Mapping[str, str] | None = None
-) -> rec.ResearchJob:
+    raw: object,
+    *,
+    round_index: int,
+    allowed_secret_mounts: tp.Mapping[str, str] | None = None,
+) -> ResearchJob:
+    """Validate one ``{name, spec}`` whose spec is a workload the submit route accepts.
+
+    A research job may not submit children: their leases would sit outside the
+    plan's chip-hour accounting, so the budget could never stop them. When
+    ``allowed_secret_mounts`` is given (a later, model-planned round), the job
+    may only mount secrets the human-approved round already mounted.
+    """
+
     if not isinstance(raw, dict):
         raise InputError("each research job must be an object with a name and a spec")
-    if not isinstance(spec := raw.get("spec"), dict):
+    spec = raw.get("spec")
+    if not isinstance(spec, dict):
         raise InputError("each research job needs a spec object")
     label = raw.get("name") or spec.get("name")
     try:
-        defn = rec.WorkloadDefinition.model_validate(spec)
+        definition = WorkloadDefinition.model_validate(spec)
     except ValueError as exc:
         raise InputError(f"research job {label!r} has an invalid workload spec: {brief_error(exc)}") from None
-    if defn.can_submit_children:
+    if definition.can_submit_children:
         raise InputError(
             f"research job {label!r} may not submit child workloads: their usage would escape the plan's budget"
         )
     if allowed_secret_mounts is not None:
-        if extra := [k for k, ref in defn.secret_mounts.items() if allowed_secret_mounts.get(k) != ref]:
+        extra = {
+            name: reference
+            for name, reference in definition.secret_mounts.items()
+            if allowed_secret_mounts.get(name) != reference
+        }
+        if extra:
             raise InputError(
                 f"research job {label!r} mounts secrets the approved plan did not ({', '.join(sorted(extra))}); "
                 "a later round may only reuse the approved round's secret mounts"
             )
     try:
-        return rec.ResearchJob(name=str(raw.get("name") or defn.name).strip()[:200], spec=spec, round=round_index)
+        return ResearchJob(name=str(raw.get("name") or definition.name).strip()[:200], spec=spec, round=round_index)
     except ValueError as exc:
         raise InputError(f"invalid research job {label!r}: {brief_error(exc)}") from None
 
 
-def lease_chip_hours(lease: rec.LeaseRecord, now: datetime) -> float:
+def lease_chip_hours(lease: LeaseRecord, now: datetime) -> float:
+    """Chip-hours one lease used, never less than any figure the plane recorded for it.
+
+    Chips are the gang's GPUs plus TPUs. A settled lease counts the larger of
+    its settled accelerator hours and its whole held time (queue included)
+    times its chips. An open lease counts everything from creation to ``now``:
+    reserved capacity is spent capacity, and an estimate that waits for
+    settlement would let a running plan overshoot its budget.
+    """
+
     gang = lease.resources
     chips = float((gang.per_replica.tpu + gang.per_replica.gpu) * gang.replicas)
     start = aware_utc(lease.created_at)
@@ -118,8 +190,10 @@ def lease_chip_hours(lease: rec.LeaseRecord, now: datetime) -> float:
 
 
 def research_budget_breach(
-    plan: rec.ResearchPlanRecord, chip_hours: float, now: datetime, started_at: datetime
+    plan: ResearchPlanRecord, chip_hours: float, now: datetime, started_at: datetime
 ) -> tuple[str, str] | None:
+    """Return ``(stop_target, reason)`` if the plan has reached its chip-hour or wall-clock budget."""
+
     if chip_hours >= plan.budget.max_chip_hours:
         return (
             "over_budget",
@@ -130,10 +204,24 @@ def research_budget_breach(
     return None
 
 
-def build_proposed_research_plan(raw: tp.Mapping[str, tp.Any], subject: str, now: datetime) -> rec.ResearchPlanRecord:
-    budget, jobs = raw["budget"], raw["jobs"]
+def build_proposed_research_plan(
+    *,
+    subject: str,
+    org_id: str,
+    project_id: str,
+    title: str,
+    goal: str,
+    jobs: tp.Sequence[object],
+    budget: ResearchBudget | tp.Mapping[str, tp.Any],
+    iterate: bool,
+    provider_id: str | None,
+    model: str | None,
+    now: datetime,
+) -> ResearchPlanRecord:
+    """Validate budget and round-0 job specs and construct a new proposed plan record."""
+
     try:
-        limits = budget if isinstance(budget, rec.ResearchBudget) else rec.ResearchBudget.model_validate(dict(budget))
+        limits = budget if isinstance(budget, ResearchBudget) else ResearchBudget.model_validate(dict(budget))
     except ValueError as exc:
         raise InputError(f"invalid research budget: {brief_error(exc)}") from None
     if not jobs:
@@ -142,18 +230,18 @@ def build_proposed_research_plan(raw: tp.Mapping[str, tp.Any], subject: str, now
         raise InputError(f"the plan lists {len(jobs)} jobs but its budget allows max_jobs={limits.max_jobs}")
     planned = tuple(research_job(item, round_index=0) for item in jobs)
     try:
-        return rec.ResearchPlanRecord(
+        return ResearchPlanRecord(
             id=f"rp_{secrets.token_hex(8)}",
             subject=subject,
-            org_id=raw["org_id"],
-            project_id=raw["project_id"],
-            title=" ".join(raw["title"].split())[:200],
-            goal=raw["goal"].strip(),
+            org_id=org_id,
+            project_id=project_id,
+            title=" ".join(title.split())[:200],
+            goal=goal.strip(),
             jobs=planned,
             budget=limits,
-            iterate=raw["iterate"],
-            provider_id=raw["provider_id"],
-            model=raw["model"],
+            iterate=iterate,
+            provider_id=provider_id,
+            model=model,
             notes=(research_note(now, "proposed", f"{subject} proposed {len(planned)} job(s)"),),
             created_at=now,
             updated_at=now,
@@ -164,28 +252,36 @@ def build_proposed_research_plan(raw: tp.Mapping[str, tp.Any], subject: str, now
 
 def build_research_summary_row(
     index: int,
-    job: rec.ResearchJob,
-    item: rec.ResearchSubmission | None,
+    job: ResearchJob,
+    item: ResearchSubmission | None,
     seen: ObservedResearchWorkload | None,
-    reports: tp.Sequence[rec.UserProgressReport],
+    reports: tp.Sequence[UserProgressReport],
 ) -> dict[str, tp.Any]:
+    """Shape one compact per-job summary row for the iteration model."""
+
     row: dict[str, tp.Any] = {"index": index, "name": job.name, "round": job.round, "spec": job.spec}
     if item is None:
-        return {**row, "state": "not_submitted"}
+        row["state"] = "not_submitted"
+        return row
     if item.workload_id is None:
-        return {**row, "state": "refused", "error": item.error}
-    wl = seen.workload if seen is not None else None
+        row.update(state="refused", error=item.error)
+        return row
+    workload = seen.workload if seen is not None else None
     row.update(
         workload_id=item.workload_id,
-        state=wl.state.value if wl is not None else "unknown",
-        failure_reason=wl.failure_reason if wl is not None else None,
-        attempts=wl.attempt if wl is not None else None,
+        state=workload.state.value if workload is not None else "unknown",
+        failure_reason=workload.failure_reason if workload is not None else None,
+        attempts=workload.attempt if workload is not None else None,
         chip_hours=round(seen.chip_hours, 4) if seen is not None else None,
     )
     if item.loss is not None:
-        row["loss"] = {"final": item.loss.final, "last_step": item.loss.last_step, "total_steps": item.loss.total_steps}
+        row["loss"] = {
+            "final": item.loss.final,
+            "last_step": item.loss.last_step,
+            "total_steps": item.loss.total_steps,
+        }
     if reports:
-        latest = max(reports, key=lambda r: (r.reported_at, -r.rank))
+        latest = max(reports, key=lambda report: (report.reported_at, -report.rank))
         row["progress"] = {
             "step": latest.step,
             "total": latest.total,
@@ -196,14 +292,17 @@ def build_research_summary_row(
 
 
 def current_round_complete(
-    plan: rec.ResearchPlanRecord,
-    by_index: tp.Mapping[int, rec.ResearchSubmission],
+    plan: ResearchPlanRecord,
+    by_index: tp.Mapping[int, ResearchSubmission],
     observed: tp.Mapping[str, ObservedResearchWorkload],
 ) -> bool:
-    for idx, job in enumerate(plan.jobs):
+    """Return whether every job in ``plan.current_round`` has been submitted and reached a final state."""
+
+    for index, job in enumerate(plan.jobs):
         if job.round != plan.current_round:
             continue
-        if (item := by_index.get(idx)) is None:
+        item = by_index.get(index)
+        if item is None:
             return False
         if item.workload_id is not None:
             seen = observed.get(item.workload_id)
@@ -212,25 +311,31 @@ def current_round_complete(
     return True
 
 
-def approved_round_secret_mounts(plan: rec.ResearchPlanRecord) -> dict[str, str]:
-    approved: dict[str, str] = {}
+def approved_round_secret_mounts(plan: ResearchPlanRecord) -> dict[str, str]:
+    """Collect the secret mounts approved by the human in round 0."""
+
+    approved_mounts: dict[str, str] = {}
     for job in plan.jobs:
         if job.round == 0:
             try:
-                approved.update(rec.WorkloadDefinition.model_validate(job.spec).secret_mounts)
+                approved_mounts.update(WorkloadDefinition.model_validate(job.spec).secret_mounts)
             except ValueError:
-                continue
-    return approved
+                continue  # a stored spec that no longer validates approves nothing
+    return approved_mounts
 
 
 def evaluate_iteration_outcome(
-    plan: rec.ResearchPlanRecord,
+    plan: ResearchPlanRecord,
     outcome: dict[str, tp.Any] | None,
+    *,
     now: datetime,
     round_number: int,
     room: int,
-    notes: list[rec.ResearchNote],
+    approved_mounts: tp.Mapping[str, str],
+    notes: list[ResearchNote],
 ) -> dict[str, tp.Any]:
+    """Validate an iteration callback outcome and return the resulting plan field updates."""
+
     finish: dict[str, tp.Any] = {"state": "finished", "finished_at": now}
     if outcome is None or "unavailable" in outcome:
         why = (outcome or {}).get("unavailable") or "no assistant provider is available"
@@ -239,9 +344,8 @@ def evaluate_iteration_outcome(
     if "finish" in outcome:
         notes.append(research_note(now, "finished", f"the iteration model finished: {str(outcome['finish'])[:1500]}"))
         return finish
-    approved_mounts = approved_round_secret_mounts(plan)
     proposed = outcome.get("jobs")
-    accepted: list[rec.ResearchJob] = []
+    accepted: list[ResearchJob] = []
     dropped = 0
     for raw in proposed if isinstance(proposed, list) else []:
         if len(accepted) >= room:
@@ -272,13 +376,15 @@ def evaluate_iteration_outcome(
 
 
 def should_skip_research_commit(
-    plan: rec.ResearchPlanRecord,
+    plan: ResearchPlanRecord,
     update: tp.Mapping[str, tp.Any],
-    submissions: tp.Sequence[rec.ResearchSubmission],
-    notes: tp.Sequence[rec.ResearchNote],
-    losses: tp.Mapping[int, rec.ResearchLoss],
+    submissions: tp.Sequence[ResearchSubmission],
+    notes: tp.Sequence[ResearchNote],
+    losses: tp.Mapping[int, ResearchLoss],
     chip_hours: float,
 ) -> bool:
+    """Return whether a step produced no reader-visible change worth rewriting the document for."""
+
     return (
         not submissions
         and not notes
@@ -290,15 +396,21 @@ def should_skip_research_commit(
 
 
 def merge_research_step(
-    current: rec.ResearchPlanRecord,
-    seen: rec.ResearchPlanRecord,
+    current: ResearchPlanRecord,
+    seen: ResearchPlanRecord,
+    *,
     now: datetime,
     update: tp.Mapping[str, tp.Any],
-    submissions: tp.Sequence[rec.ResearchSubmission],
-    notes: tp.Sequence[rec.ResearchNote],
+    submissions: tp.Sequence[ResearchSubmission],
+    notes: tp.Sequence[ResearchNote],
     chip_hours: float,
-    losses: tp.Mapping[int, rec.ResearchLoss] | None = None,
-) -> tuple[rec.ResearchPlanRecord, bool, list[str]]:
+    losses: tp.Mapping[int, ResearchLoss] | None = None,
+) -> tuple[ResearchPlanRecord, bool, list[str]]:
+    """Compare-and-set merge one step's changes onto ``current`` without losing submissions or concurrent stops."""
+
+    # Compare-and-set on the last write, not only the state: a second replica
+    # (or a stop) that wrote meanwhile wins the lifecycle fields, so two steps
+    # can never both plan a round over each other.
     raced = current.state != seen.state or current.updated_at != seen.updated_at
     known = {item.job_index for item in current.submitted}
     stored = tuple(
@@ -310,32 +422,83 @@ def merge_research_step(
     submitted = (*stored, *(item for item in submissions if item.job_index not in known))
     fields: dict[str, tp.Any] = {
         "submitted": submitted,
-        "notes": (*current.notes, *fresh_research_notes(current.notes, notes))[-rec.MAX_RESEARCH_NOTES :],
+        "notes": (*current.notes, *fresh_research_notes(current.notes, notes))[-MAX_RESEARCH_NOTES:],
         "updated_at": now,
-        **(dict(update) if not raced else {}),
     }
-    fields["spent"] = rec.ResearchSpend(
+    if not raced:
+        fields.update(update)
+    fields["spent"] = ResearchSpend(
         chip_hours=max(current.spent.chip_hours, chip_hours),
         jobs_submitted=sum(1 for item in submitted if item.workload_id is not None),
         rounds=fields.get("current_round", current.current_round) + 1,
     )
-    updated = rec.ResearchPlanRecord.model_validate(current.model_copy(update=fields).model_dump())
-    return updated, raced, [item.workload_id for item in submissions if item.workload_id is not None]
+    updated = ResearchPlanRecord.model_validate(current.model_copy(update=fields).model_dump())
+    new_ids = [item.workload_id for item in submissions if item.workload_id is not None]
+    return updated, raced, new_ids
 
 
 def build_research_step_events(
-    current: rec.ResearchPlanRecord,
-    updated: rec.ResearchPlanRecord,
+    current: ResearchPlanRecord,
+    updated: ResearchPlanRecord,
+    *,
     new_ids: tp.Sequence[str],
     planned: int,
     raced: bool,
-) -> list[rec.AuditEvent]:
-    specs: list[tuple[str, dict[str, tp.Any]]] = []
+) -> list[AuditEvent]:
+    """Build the audit events emitted when one research step commits."""
+
+    events: list[AuditEvent] = []
     if new_ids:
-        specs.append(("research_plan.submitted", {"workload_ids": list(new_ids)}))
+        events.append(
+            research_plan_event(
+                updated.subject,
+                updated,
+                "research_plan.submitted",
+                {"workload_ids": list(new_ids)},
+                previous=current.state,
+            )
+        )
     if planned and not raced:
-        specs.append(("research_plan.round_planned", {"round": updated.current_round, "jobs": planned}))
+        events.append(
+            research_plan_event(
+                updated.subject,
+                updated,
+                "research_plan.round_planned",
+                {"round": updated.current_round, "jobs": planned},
+                previous=current.state,
+            )
+        )
     if updated.state != current.state:
-        action = "started" if updated.state == "running" else updated.state
-        specs.append((f"research_plan.{action}", {"reason": updated.stop_reason} if updated.stop_reason else {}))
-    return [research_plan_event(updated.subject, updated, act, pay, previous=current.state) for act, pay in specs]
+        action = {"running": "started"}.get(updated.state, updated.state)
+        events.append(
+            research_plan_event(
+                updated.subject,
+                updated,
+                f"research_plan.{action}",
+                {"reason": updated.stop_reason} if updated.stop_reason else {},
+                previous=current.state,
+            )
+        )
+    return events
+
+
+__all__ = (
+    "ObservedResearchWorkload",
+    "approved_round_secret_mounts",
+    "aware_utc",
+    "brief_error",
+    "build_proposed_research_plan",
+    "build_research_step_events",
+    "build_research_summary_row",
+    "current_round_complete",
+    "evaluate_iteration_outcome",
+    "fresh_research_notes",
+    "lease_chip_hours",
+    "merge_research_step",
+    "read_view",
+    "research_budget_breach",
+    "research_job",
+    "research_note",
+    "research_plan_event",
+    "should_skip_research_commit",
+)
