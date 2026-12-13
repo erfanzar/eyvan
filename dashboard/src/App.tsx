@@ -8,19 +8,30 @@ import {
   Fragment,
   Suspense,
   lazy,
-  startTransition,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
-  type ComponentProps,
   type ComponentType,
   type ReactNode,
 } from "react";
 
 import { ApiError, apiClient, computeOverview, type EyvanApiClient } from "./api/client";
-import * as Oidc from "./auth/oidc";
+import {
+  NO_AUTH_CAPABILITIES,
+  capabilitiesForPermissions,
+  configuredScope,
+  currentIdentity,
+  isOidcConfigured,
+  isTeamMode,
+  isTeamSession,
+  localAttachmentsAvailable,
+  logout,
+  type AuthCapabilities,
+  type AuthIdentity,
+  type AuthScope,
+} from "./auth/oidc";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ErrorCard } from "./components/ErrorCard";
 import { ErrorState, LoadingState } from "./components/PageState";
@@ -31,7 +42,6 @@ import {
   type EditingWorkflowContext,
 } from "./components/SubmitWorkloadModalCore";
 import { useAssistantDockState } from "./components/assistantDockState";
-import { usePatch } from "./components/ui";
 import { crossRegionPolicyLabel } from "./lib/crossRegionPolicy";
 import { useLiveRefresh } from "./lib/useLiveRefresh";
 import { useVisibilityPolling } from "./lib/useVisibilityPolling";
@@ -68,10 +78,8 @@ const WorkflowsPage = lazyPage(() => import("./pages/WorkflowsPage"), "Workflows
 const WorkloadDetailPage = lazyPage(() => import("./pages/WorkloadDetailPage"), "WorkloadDetailPage");
 const WorkloadsPage = lazyPage(() => import("./pages/WorkloadsPage"), "WorkloadsPage");
 
-const REFRESH_MS = 30_000;
-const ACTIVE_WL = new Set(["running", "checkpointing", "provisioning", "preempting"]);
-const LIVE_LEASE = new Set(["active", "revoking", "activating"]);
-const FULL_AUTH = { canRead: true, canManageFleet: true };
+const REFRESH_INTERVAL_MS = 30_000;
+const ACTIVE_WL_STATES = new Set(["running", "checkpointing", "provisioning", "preempting"]);
 
 type DashboardClient = Pick<
   EyvanApiClient,
@@ -84,18 +92,24 @@ type DashboardClient = Pick<
   | "listCells"
   | "listAuditEvents"
 >;
+interface DashboardLoadAuthority {
+  canRead: boolean;
+  canManageFleet: boolean;
+}
+const FULL_DASHBOARD_AUTHORITY: DashboardLoadAuthority = { canRead: true, canManageFleet: true };
 
 /** Load one coherent dashboard snapshot without issuing known-forbidden reads. */
 export async function loadDashboardData(
   client: DashboardClient = apiClient,
-  authority: { canRead: boolean; canManageFleet: boolean } = FULL_AUTH,
-  scope: Oidc.AuthScope = Oidc.configuredScope(),
+  authority: DashboardLoadAuthority = FULL_DASHBOARD_AUTHORITY,
+  scope: AuthScope = configuredScope(),
   signal?: AbortSignal,
 ): Promise<T.DashboardData> {
   const s = { orgId: scope.orgId, projectId: scope.projectId };
-  const healthP = client.getHealth(signal);
+  const healthPromise = client.getHealth(signal);
   if (!authority.canRead) {
-    const [health, cells] = [await healthP, authority.canManageFleet ? await client.listCells([], s, signal) : []];
+    const health = await healthPromise;
+    const cells = authority.canManageFleet ? await client.listCells([], s, signal) : [];
     return {
       health,
       overview: computeOverview([], cells, [], []),
@@ -109,7 +123,7 @@ export async function loadDashboardData(
     };
   }
   const [health, workloads, leases, budgets, policies, queueTrend, auditEvents] = await Promise.all([
-    healthP,
+    healthPromise,
     client.listWorkloads({}, s, signal),
     client.listLeases(s, signal, authority.canManageFleet),
     client.listBudgets(s, signal),
@@ -120,12 +134,13 @@ export async function loadDashboardData(
   const cells = authority.canManageFleet ? await client.listCells(leases, s, signal) : [];
   const activeCell = new Map<string, string>();
   for (const l of leases) {
-    if (l.cell && l.workloadId && (LIVE_LEASE.has(l.state) || !activeCell.has(l.workloadId))) {
+    if (!l.cell || !l.workloadId) continue;
+    if (l.state === "active" || l.state === "revoking" || l.state === "activating" || !activeCell.has(l.workloadId)) {
       activeCell.set(l.workloadId, l.cell);
     }
   }
   const enriched = workloads.map((w) => {
-    const cell = !w.cell && ACTIVE_WL.has(w.status) ? activeCell.get(w.id) : undefined;
+    const cell = !w.cell && ACTIVE_WL_STATES.has(w.status) ? activeCell.get(w.id) : undefined;
     return cell ? { ...w, cell } : w;
   });
   return {
@@ -142,11 +157,10 @@ export async function loadDashboardData(
 }
 
 export const SELECTED_SCOPE_STORAGE_KEY = "eyvan.selected.scope";
-const scopeKey = (s: Oidc.AuthScope) => JSON.stringify([s.orgId, s.projectId]);
-const scopeSnap = (s: Oidc.AuthScope): Oidc.AuthScope => ({ orgId: s.orgId, projectId: s.projectId });
-const is403 = (err: unknown) => err instanceof ApiError && err.status === 403;
+const scopeKey = (s: AuthScope) => JSON.stringify([s.orgId, s.projectId]);
+const scopeSnap = (s: AuthScope): AuthScope => ({ orgId: s.orgId, projectId: s.projectId });
 
-function readSavedScope(): Oidc.AuthScope | undefined {
+function readSavedScope(): AuthScope | undefined {
   try {
     const p = JSON.parse(globalThis.localStorage?.getItem(SELECTED_SCOPE_STORAGE_KEY) || "null") as {
       orgId?: unknown;
@@ -160,7 +174,7 @@ function readSavedScope(): Oidc.AuthScope | undefined {
   }
   return undefined;
 }
-function saveSelectedScope(scope: Oidc.AuthScope): void {
+function saveSelectedScope(scope: AuthScope): void {
   try {
     globalThis.localStorage?.setItem(SELECTED_SCOPE_STORAGE_KEY, JSON.stringify(scopeSnap(scope)));
   } catch {
@@ -181,7 +195,7 @@ export function selectableScopes(
 
 export function chooseInitialScope(
   authority: T.SessionAuthority,
-  preferred: Oidc.AuthScope,
+  preferred: AuthScope,
 ): T.EffectiveProjectScope | undefined {
   const c = selectableScopes(authority.scopes);
   return (
@@ -196,20 +210,26 @@ const findScope = (a: T.SessionAuthority | null, orgId: string, projectId: strin
   a?.scopes.find((s) => s.orgId === orgId && s.projectId === projectId);
 const permsFor = (a: T.SessionAuthority | null, orgId: string, projectId: string): T.SessionPermission[] =>
   a ? [...new Set([...a.globalPermissions, ...(findScope(a, orgId, projectId)?.permissions ?? [])])] : [];
-const capsFor = (a: T.SessionAuthority | null, orgId: string, projectId: string): Oidc.AuthCapabilities =>
-  Oidc.capabilitiesForPermissions(
-    permsFor(a, orgId, projectId),
-    findScope(a, orgId, projectId)?.acceptsNewWork ?? false,
-  );
+const capsFor = (a: T.SessionAuthority | null, orgId: string, projectId: string): AuthCapabilities =>
+  capabilitiesForPermissions(permsFor(a, orgId, projectId), findScope(a, orgId, projectId)?.acceptsNewWork ?? false);
 const hasAnyRead = (a: T.SessionAuthority | null) =>
   Boolean(a?.globalPermissions.includes("read") || a?.scopes.some((s) => s.permissions.includes("read")));
 const authFingerprint = (a: T.SessionAuthority) =>
-  JSON.stringify([a.globalPermissions, a.scopes.map((s) => [scopeKey(s), s.permissions, s.acceptsNewWork, s.enabled])]);
+  JSON.stringify({
+    g: a.globalPermissions,
+    s: a.scopes.map((s) => [scopeKey(s), s.permissions, s.acceptsNewWork, s.enabled]),
+  });
 
 interface AppSnapshot {
   authority: T.SessionAuthority | null;
   selectedScope: T.EffectiveProjectScope | null;
   data: T.DashboardData | null;
+}
+interface SubmissionAck {
+  id: string;
+  name: string;
+  orgId: string;
+  projectId: string;
 }
 interface DetailFailure {
   workloadId: string;
@@ -217,7 +237,7 @@ interface DetailFailure {
 }
 interface SubmitInteraction {
   id: number;
-  scope: Oidc.AuthScope;
+  scope: AuthScope;
   epoch: number;
   initialTab?: "command" | "easydel";
   initialMode?: T.EasyDeLWorkflowMode;
@@ -225,65 +245,41 @@ interface SubmitInteraction {
 }
 export interface AppProps {
   client?: EyvanApiClient;
-  identityProvider?: () => Oidc.AuthIdentity | undefined;
+  identityProvider?: () => AuthIdentity | undefined;
 }
 
-type RunDetailApi = Pick<
-  ComponentProps<typeof RunDetailPage>,
-  | "loadRun"
-  | "loadSeries"
-  | "loadHistograms"
-  | "loadEpisodes"
-  | "loadEpisodeCurve"
-  | "loadEpisodeBreakdown"
-  | "loadRollouts"
-  | "loadRollout"
-  | "loadCompletions"
-  | "loadCompletion"
-  | "loadCompletionStats"
-  | "loadTable"
-  | "loadMedia"
-  | "loadBlob"
->;
-type InfDetailApi = Pick<
-  ComponentProps<typeof InferenceDetailPage>,
-  | "loadDetail"
-  | "loadShapes"
-  | "onUpdate"
-  | "onScale"
-  | "onPause"
-  | "onResume"
-  | "onDelete"
-  | "onRevealKey"
-  | "onRotateKey"
-  | "onDrainReplica"
->;
-
-export default function App({ client = apiClient, identityProvider = Oidc.currentIdentity }: AppProps) {
-  const dock = useAssistantDockState();
+export default function App({ client = apiClient, identityProvider = currentIdentity }: AppProps) {
   const [route, setRoute] = useState<Route>(() => parseRoute());
   const [snapshot, setSnapshot] = useState<AppSnapshot>({ authority: null, selectedScope: null, data: null });
-  const [ui, patchUi] = usePatch(() => ({
-    auxRev: 0,
-    providersRev: 0,
-    selectedWorkload: null as T.WorkloadDetail | null,
-    detailAuthority: null as T.SessionAuthority | null,
-    loadingDetail: false,
-    error: null as string | null,
-    detailFailure: null as DetailFailure | null,
-    submit: null as SubmitInteraction | null,
-    shapes: { shapes: [] as T.AvailableShape[], loading: false, error: null as string | null },
-    submissionAck: null as { id: string; name: string; orgId: string; projectId: string } | null,
-    mobileNavOpen: false,
-    toast: null as { message: string; error?: boolean } | null,
-    refreshWarning: null as string | null,
-    assistantMounted: dock.open,
-  }));
+  const [auxRev, setAuxRev] = useState(0);
+  const [selectedWorkload, setSelectedWorkload] = useState<T.WorkloadDetail | null>(null);
+  const [detailAuthority, setDetailAuthority] = useState<T.SessionAuthority | null>(null);
+  const [loadingDetail, setLoadingDetail] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [detailFailure, setDetailFailure] = useState<DetailFailure | null>(null);
+  const [submitInteraction, setSubmitInteraction] = useState<SubmitInteraction | null>(null);
+  const [shapesState, setShapesState] = useState<{
+    shapes: T.AvailableShape[];
+    loading: boolean;
+    error: string | null;
+  }>({
+    shapes: [],
+    loading: false,
+    error: null,
+  });
+  const [submissionAck, setSubmissionAck] = useState<SubmissionAck | null>(null);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [toast, setToast] = useState<{ message: string; error?: boolean } | null>(null);
+  const [refreshWarning, setRefreshWarning] = useState<string | null>(null);
+  const dock = useAssistantDockState();
+  const [assistantMounted, setAssistantMounted] = useState(() => dock.open);
+  const [providersRev, setProvidersRev] = useState(0);
+  const bumpProviders = useCallback(() => setProvidersRev((v) => v + 1), []);
 
-  const bumpProviders = useCallback(() => patchUi((p) => ({ providersRev: p.providersRev + 1 })), [patchUi]);
   useEffect(() => {
-    if (dock.open && !ui.assistantMounted) patchUi({ assistantMounted: true });
-  }, [dock.open, patchUi, ui.assistantMounted]);
+    if (dock.open && !assistantMounted) setAssistantMounted(true);
+  }, [assistantMounted, dock.open]);
+
   useEffect(() => {
     if (route.section !== "assistant") return;
     dock.setOpen(true);
@@ -293,7 +289,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
   const mountedRef = useRef(false);
   const snapshotRef = useRef(snapshot);
   snapshotRef.current = snapshot;
-  const desiredScopeRef = useRef<Oidc.AuthScope>(readSavedScope() ?? Oidc.configuredScope());
+  const desiredScopeRef = useRef<AuthScope>(readSavedScope() ?? configuredScope());
   const dashReqRef = useRef(0);
   const dashAbortRef = useRef<AbortController | null>(null);
   const detailReqRef = useRef(0);
@@ -301,34 +297,36 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
   const scopeEpochRef = useRef(0);
   const scopeOpAbortRef = useRef<AbortController>(new AbortController());
   const detailRouteIdRef = useRef<string | undefined>(undefined);
-  const detailFailureRef = useRef<DetailFailure | null>(ui.detailFailure);
-  detailFailureRef.current = ui.detailFailure;
-  const submitRef = useRef<SubmitInteraction | null>(ui.submit);
-  submitRef.current = ui.submit;
+  const detailFailureRef = useRef<DetailFailure | null>(detailFailure);
+  detailFailureRef.current = detailFailure;
+  const submitRef = useRef<SubmitInteraction | null>(submitInteraction);
+  submitRef.current = submitInteraction;
   const submitSeqRef = useRef(0);
 
   const setSnap = useCallback((next: AppSnapshot) => {
     snapshotRef.current = next;
     setSnapshot(next);
   }, []);
+
   const patchData = useCallback((fn: (d: T.DashboardData) => T.DashboardData) => {
-    setSnapshot((cur) => (snapshotRef.current = cur.data ? { ...cur, data: fn(cur.data) } : cur));
+    setSnapshot((cur) => {
+      const next = cur.data ? { ...cur, data: fn(cur.data) } : cur;
+      snapshotRef.current = next;
+      return next;
+    });
   }, []);
-  const setDetailFail = useCallback(
-    (detailFailure: DetailFailure | null) => {
-      detailFailureRef.current = detailFailure;
-      patchUi({ detailFailure });
-    },
-    [patchUi],
-  );
-  const closeSubmit = useCallback(
-    (id?: number) => {
-      if (id !== undefined && submitRef.current?.id !== id) return;
-      submitRef.current = null;
-      patchUi({ submit: null });
-    },
-    [patchUi],
-  );
+
+  const setDetailFail = useCallback((failure: DetailFailure | null) => {
+    detailFailureRef.current = failure;
+    setDetailFailure(failure);
+  }, []);
+
+  const closeSubmit = useCallback((id?: number) => {
+    if (id !== undefined && submitRef.current?.id !== id) return;
+    submitRef.current = null;
+    setSubmitInteraction(null);
+  }, []);
+
   const invalidateScopeOps = useCallback(() => {
     scopeEpochRef.current += 1;
     scopeOpAbortRef.current.abort();
@@ -336,35 +334,34 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
     detailAbortRef.current?.abort();
     detailReqRef.current += 1;
   }, []);
+
   const resetTransient = useCallback(
-    (keepFail: DetailFailure | null = null, extra?: Partial<typeof ui>) => {
-      detailFailureRef.current = keepFail;
-      submitRef.current = null;
-      patchUi({
-        selectedWorkload: null,
-        detailAuthority: null,
-        loadingDetail: false,
-        detailFailure: keepFail,
-        submit: null,
-        submissionAck: null,
-        mobileNavOpen: false,
-        toast: null,
-        ...extra,
-      });
+    (keepFail: DetailFailure | null = null) => {
+      setSelectedWorkload(null);
+      setDetailAuthority(null);
+      setLoadingDetail(false);
+      setDetailFail(keepFail);
+      closeSubmit();
+      setSubmissionAck(null);
+      setMobileNavOpen(false);
+      setToast(null);
     },
-    [patchUi],
+    [closeSubmit, setDetailFail],
   );
+
   const fenceAuthority = useCallback(
     (keepFail: DetailFailure | null = null) => {
       invalidateScopeOps();
       setSnap({ authority: null, selectedScope: null, data: null });
-      resetTransient(keepFail, { refreshWarning: null, error: null });
+      resetTransient(keepFail);
+      setRefreshWarning(null);
+      setError(null);
     },
     [invalidateScopeOps, resetTransient, setSnap],
   );
 
   const refreshDashboard = useCallback(
-    async (preferred: Oidc.AuthScope = desiredScopeRef.current, background = false): Promise<boolean> => {
+    async (preferred: AuthScope = desiredScopeRef.current, background = false): Promise<boolean> => {
       const pref = scopeSnap(preferred);
       const reqId = ++dashReqRef.current;
       dashAbortRef.current?.abort();
@@ -383,7 +380,9 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
             invalidateScopeOps();
             desiredScopeRef.current = pref;
             setSnap({ authority: session, selectedScope: null, data: null });
-            resetTransient(null, { error: "This identity has no effective Eyvan project scope", refreshWarning: null });
+            resetTransient(null);
+            setError("This identity has no effective Eyvan project scope");
+            setRefreshWarning(null);
             return false;
           }
           const perms = permsFor(session, selected.orgId, selected.projectId);
@@ -394,6 +393,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
           if (scopeChanged || authChanged) {
             const pf = detailFailureRef.current;
             invalidateScopeOps();
+            resetTransient(pf && pf.workloadId === detailRouteIdRef.current ? pf : null);
             let retained = !scopeChanged && perms.includes("read") ? prev.data : null;
             if (retained && !caps.manageFleet) {
               retained = {
@@ -405,9 +405,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
             }
             desiredScopeRef.current = scopeSnap(selected);
             setSnap({ authority: session, selectedScope: selected, data: retained });
-            resetTransient(pf && pf.workloadId === detailRouteIdRef.current ? pf : null, {
-              refreshWarning: retained ? "Refreshing dashboard data; showing the last successful snapshot." : null,
-            });
+            setRefreshWarning(retained ? "Refreshing dashboard data; showing the last successful snapshot." : null);
           }
           try {
             data = await loadDashboardData(
@@ -419,37 +417,41 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
             break;
           } catch (err) {
             if (!current()) return false;
-            if (is403(err)) {
+            const forbidden = err instanceof ApiError && err.status === 403;
+            if (forbidden) {
               saw403 = true;
               fenceAuthority();
             }
-            if (!is403(err) || attempt === 1) throw err;
+            if (!forbidden || attempt === 1) throw err;
           }
         }
         if (!session || !selected || !data || !current()) return false;
         desiredScopeRef.current = scopeSnap(selected);
         setSnap({ authority: session, selectedScope: selected, data });
-        patchUi((p) => ({ auxRev: p.auxRev + 1, error: null, refreshWarning: null }));
+        setAuxRev((r) => r + 1);
+        setError(null);
+        setRefreshWarning(null);
         return true;
       } catch (err) {
         if (!current()) return false;
         const msg = err instanceof Error ? err.message : "Unexpected dashboard error";
-        const authFail = saw403 || is403(err);
+        const authFail = saw403 || (err instanceof ApiError && err.status === 403);
         if (authFail) fenceAuthority();
         if (background && snapshotRef.current.data && !authFail) {
-          patchUi({ refreshWarning: `Live refresh failed; showing the last successful snapshot. ${msg}` });
+          setRefreshWarning(`Live refresh failed; showing the last successful snapshot. ${msg}`);
         } else {
-          patchUi({ error: msg, refreshWarning: null });
+          setError(msg);
+          setRefreshWarning(null);
         }
         return false;
       }
     },
-    [client, fenceAuthority, invalidateScopeOps, patchUi, resetTransient, setSnap],
+    [client, fenceAuthority, invalidateScopeOps, resetTransient, setSnap],
   );
 
   const refreshAfter403 = useCallback(
     async (err: unknown, relevant = true) => {
-      if (relevant && is403(err)) {
+      if (relevant && err instanceof ApiError && err.status === 403) {
         fenceAuthority();
         await refreshDashboard(desiredScopeRef.current, false);
       }
@@ -460,7 +462,8 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
   const withAuthorityRefresh = useCallback(
     async <R,>(req: () => Promise<R>): Promise<R> => {
       const epoch = scopeEpochRef.current;
-      const reqScope = snapshotRef.current.selectedScope ? scopeSnap(snapshotRef.current.selectedScope) : null;
+      const sel = snapshotRef.current.selectedScope;
+      const reqScope = sel ? scopeSnap(sel) : null;
       try {
         return await req();
       } catch (err) {
@@ -488,8 +491,8 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
       detailAbortRef.current?.abort();
       const ctrl = (detailAbortRef.current = new AbortController());
       if (!background) {
-        detailFailureRef.current = null;
-        patchUi({ loadingDetail: true, detailFailure: null });
+        setLoadingDetail(true);
+        setDetailFail(null);
       }
       const current = () =>
         mountedRef.current &&
@@ -506,23 +509,26 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
         if (!permsFor(resAuth, wlScope.orgId, wlScope.projectId).includes("read")) {
           throw new ApiError("Workload detail is no longer readable", 403);
         }
-        detailFailureRef.current = null;
-        patchUi({ detailAuthority: resAuth, selectedWorkload: wl, detailFailure: null });
+        setDetailAuthority(resAuth);
+        setSelectedWorkload(wl);
+        setDetailFail(null);
       } catch (err) {
         if (!current()) return;
         const failure: DetailFailure = {
           workloadId: id,
           error: err instanceof Error ? err : new Error("Unable to load workload"),
         };
-        if (is403(err)) {
+        if (err instanceof ApiError && err.status === 403) {
           fenceAuthority(failure);
           await refreshDashboard(reqScope, false);
-        } else if (!background) setDetailFail(failure);
+        } else if (!background) {
+          setDetailFail(failure);
+        }
       } finally {
-        if (current() && !background) patchUi({ loadingDetail: false });
+        if (current() && !background) setLoadingDetail(false);
       }
     },
-    [client, fenceAuthority, patchUi, refreshDashboard, setDetailFail],
+    [client, fenceAuthority, refreshDashboard, setDetailFail],
   );
 
   const refreshDetailAuto = useCallback(() => {
@@ -532,8 +538,8 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
 
   useEffect(() => {
     mountedRef.current = true;
-    void refreshDashboard(readSavedScope() ?? Oidc.configuredScope());
-    const onHash = () => startTransition(() => setRoute(parseRoute()));
+    void refreshDashboard(readSavedScope() ?? configuredScope());
+    const onHash = () => setRoute(parseRoute());
     globalThis.addEventListener("hashchange", onHash);
     return () => {
       mountedRef.current = false;
@@ -550,11 +556,11 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
     : false;
   const capabilities = selectedScope
     ? capsFor(authority, selectedScope.orgId, selectedScope.projectId)
-    : Oidc.NO_AUTH_CAPABILITIES;
+    : NO_AUTH_CAPABILITIES;
 
   useVisibilityPolling(
     () => void refreshDashboard(desiredScopeRef.current, true),
-    REFRESH_MS,
+    REFRESH_INTERVAL_MS,
     authority !== null && selectedScope !== null,
   );
 
@@ -594,12 +600,12 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
     capacity: capabilities.manageFleet,
     billing: capabilities.manageFleet,
     audit: canRead,
-    settings: Oidc.isTeamMode() || capabilities.manageFleet,
+    settings: isTeamMode() || capabilities.manageFleet,
     assistant: false,
   };
   const routed = accessibleRoute(route, sectionAvailability);
   const activeRoute: Route =
-    "workloadId" in routed && !hasAnyRead(authority) && ui.detailFailure?.workloadId !== routed.workloadId
+    "workloadId" in routed && !hasAnyRead(authority) && detailFailure?.workloadId !== routed.workloadId
       ? { section: "workloads" }
       : routed;
   const routeDetailId = "workloadId" in route ? route.workloadId : undefined;
@@ -608,42 +614,44 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
   const scopeIdentity = selectedScope ? scopeKey(selectedScope) : "authority-pending";
 
   useEffect(() => {
-    if (!detailRouteId || ui.error) {
+    if (!detailRouteId || error) {
       detailAbortRef.current?.abort();
       detailReqRef.current += 1;
-      patchUi({ loadingDetail: false, selectedWorkload: null, detailAuthority: null });
+      setLoadingDetail(false);
+      setSelectedWorkload(null);
+      setDetailAuthority(null);
       if (!routeDetailId || detailFailureRef.current?.workloadId !== routeDetailId) setDetailFail(null);
       return;
     }
-    if (detailFailureRef.current?.workloadId === detailRouteId) return patchUi({ loadingDetail: false });
-    if (ui.selectedWorkload?.id !== detailRouteId) void loadWorkloadDetail(detailRouteId);
+    if (detailFailureRef.current?.workloadId === detailRouteId) return setLoadingDetail(false);
+    if (selectedWorkload?.id !== detailRouteId) void loadWorkloadDetail(detailRouteId);
   }, [
-    ui.detailFailure,
+    detailFailure,
     detailRouteId,
-    ui.error,
+    error,
     loadWorkloadDetail,
-    patchUi,
     routeDetailId,
     scopeIdentity,
-    ui.selectedWorkload?.id,
+    selectedWorkload?.id,
     setDetailFail,
   ]);
 
   useVisibilityPolling(
     refreshDetailAuto,
-    REFRESH_MS,
-    detailRouteId !== undefined && ui.error === null && hasAnyRead(authority),
+    REFRESH_INTERVAL_MS,
+    detailRouteId !== undefined && error === null && hasAnyRead(authority),
   );
-  useEffect(() => {
-    if (!ui.toast) return;
-    const t = globalThis.setTimeout(() => patchUi({ toast: null }), 3200);
-    return () => globalThis.clearTimeout(t);
-  }, [patchUi, ui.toast]);
 
-  const notify = useCallback((message: string) => patchUi({ toast: { message } }), [patchUi]);
+  useEffect(() => {
+    if (!toast) return;
+    const t = globalThis.setTimeout(() => setToast(null), 3200);
+    return () => globalThis.clearTimeout(t);
+  }, [toast]);
+
+  const notify = useCallback((message: string) => setToast({ message }), []);
   const goTo = (section: Section) => navigate({ section });
-  const openWorkload = (workloadId: string) => navigate({ section: "workloads", workloadId });
-  const openWorkflow = (workflowId: string) => navigate({ section: "workflows", workflowId });
+  const openWorkload = (id: string) => navigate({ section: "workloads", workloadId: id });
+  const openWorkflow = (id: string) => navigate({ section: "workflows", workflowId: id });
   const openRun = (runId: string) => navigate({ section: "runs", runId });
   const openCompare = (compareIds: string[]) => navigate({ section: "runs", compareIds });
   const openExperiment = (experimentId: string) => navigate({ section: "experiments", experimentId });
@@ -666,20 +674,18 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
       editingWorkflow: opts?.editingWorkflow ?? null,
     };
     submitRef.current = interaction;
-    patchUi({ submit: interaction, shapes: { shapes: [], loading: true, error: null } });
+    setSubmitInteraction(interaction);
+    setShapesState({ shapes: [], loading: true, error: null });
     withAuthorityRefresh(() => client.listAvailableShapes(s, scopeOpAbortRef.current.signal))
       .then(
-        (shapes) =>
-          submitRef.current?.id === interaction.id && patchUi({ shapes: { shapes, loading: false, error: null } }),
+        (shapes) => submitRef.current?.id === interaction.id && setShapesState({ shapes, loading: false, error: null }),
       )
       .catch((err: unknown) => {
         if (submitRef.current?.id !== interaction.id) return;
-        patchUi({
-          shapes: {
-            shapes: [],
-            loading: false,
-            error: err instanceof Error ? err.message : "Unable to read what this scope can run on",
-          },
+        setShapesState({
+          shapes: [],
+          loading: false,
+          error: err instanceof Error ? err.message : "Unable to read what this scope can run on",
         });
       });
   };
@@ -695,18 +701,20 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
     dashReqRef.current += 1;
     invalidateScopeOps();
     setSnap({ authority, selectedScope: scope, data: null });
-    resetTransient(null, { refreshWarning: null, error: null });
+    resetTransient(null);
+    setRefreshWarning(null);
+    setError(null);
     navigate({ section: "overview" });
     void refreshDashboard(s);
   };
 
-  const mutationCurrent = (epoch: number, scope: Oidc.AuthScope) =>
+  const mutationCurrent = (epoch: number, scope: AuthScope) =>
     mountedRef.current &&
     scopeEpochRef.current === epoch &&
     snapshotRef.current.selectedScope !== null &&
     scopeKey(snapshotRef.current.selectedScope) === scopeKey(scope);
 
-  const fleetScope = selectedScope ? scopeSnap(selectedScope) : Oidc.configuredScope();
+  const fleetScope = selectedScope ? scopeSnap(selectedScope) : configuredScope();
   const { orgId: fleetOrg, projectId: fleetProject } = fleetScope;
 
   const submitWorkload = async (input: T.SubmitWorkloadInput, interaction: SubmitInteraction) => {
@@ -728,10 +736,12 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
       if (!mutationCurrent(interaction.epoch, s)) return wl;
       if (permsFor(cur.authority, s.orgId, s.projectId).includes("read")) {
         patchData((d) => ({ ...d, workloads: [wl, ...d.workloads.filter((i) => i.id !== wl.id)] }));
-        patchUi({ selectedWorkload: wl, detailAuthority: cur.authority, submissionAck: null });
+        setSelectedWorkload(wl);
+        setDetailAuthority(cur.authority);
+        setSubmissionAck(null);
         openWorkload(wl.id);
       } else {
-        patchUi({ submissionAck: { id: wl.id, name: wl.name, orgId: wl.org, projectId: wl.project } });
+        setSubmissionAck({ id: wl.id, name: wl.name, orgId: wl.org, projectId: wl.project });
         navigate({ section: "workloads" });
       }
       notify(`${wl.name} submitted to the ${wl.priority} band`);
@@ -754,7 +764,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
     await refreshFleet();
   };
   const runProjectOp = async <R,>(
-    run: (s: Oidc.AuthScope, sig: AbortSignal) => Promise<R>,
+    run: (s: AuthScope, sig: AbortSignal) => Promise<R>,
     onOk: (r: R) => void,
   ): Promise<R> => {
     const cur = snapshotRef.current;
@@ -802,16 +812,16 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
     );
 
   const operateWorkload = async (action: "cancel" | "checkpoint" | "retry" | "kick") => {
-    const wl = ui.selectedWorkload;
+    const wl = selectedWorkload;
     if (!wl) return;
     const s = { orgId: wl.org, projectId: wl.project };
     const selSnap = snapshotRef.current.selectedScope ? scopeSnap(snapshotRef.current.selectedScope) : s;
-    if (!capsFor(ui.detailAuthority, s.orgId, s.projectId).operateWorkloads) return;
+    if (!capsFor(detailAuthority, s.orgId, s.projectId).operateWorkloads) return;
     const epoch = scopeEpochRef.current;
     try {
       const updated = await client.workloadAction(wl.id, action, s, scopeOpAbortRef.current.signal);
       if (!mutationCurrent(epoch, selSnap)) return;
-      if (detailRouteIdRef.current === wl.id) patchUi({ selectedWorkload: updated });
+      if (detailRouteIdRef.current === wl.id) setSelectedWorkload(updated);
       if (scopeKey(s) === scopeKey(selSnap)) {
         patchData((d) => ({ ...d, workloads: d.workloads.map((i) => (i.id === updated.id ? updated : i)) }));
       }
@@ -819,16 +829,14 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
     } catch (err) {
       await refreshAfter403(err, mutationCurrent(epoch, selSnap));
       if (mutationCurrent(epoch, selSnap) && detailRouteIdRef.current === wl.id) {
-        patchUi({
-          toast: { message: err instanceof Error ? err.message : `Unable to ${action} workload`, error: true },
-        });
+        setToast({ message: err instanceof Error ? err.message : `Unable to ${action} workload`, error: true });
       }
     }
   };
 
   // Scope-bound, prop-ready API bundles rebuilt only when client, scope, or manageFleet change.
   const api = useMemo(() => {
-    const s: Oidc.AuthScope = { orgId: fleetOrg, projectId: fleetProject };
+    const s: AuthScope = { orgId: fleetOrg, projectId: fleetProject };
     const g = withAuthorityRefresh;
     const wfCommon = {
       loadWorkflows: (o: T.WorkflowListOptions, sig: AbortSignal) => g(() => client.listWorkflows(o, s, sig)),
@@ -844,44 +852,52 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
       onCreateNote: (input: T.CollaborationNoteInput) => client.createNote(input, s),
       onDeleteNote: (id: string) => client.deleteNote(id, s),
     };
-    const runDetail: RunDetailApi = {
-      loadRun: (id, sig) => client.getRun(id, s, sig),
-      loadSeries: (id, o, sig) => client.getRunSeries(id, o, s, sig),
-      loadHistograms: (id, o, sig) => client.getRunHistograms(id, o, s, sig),
-      loadEpisodes: (id, o, sig) => client.listRunEpisodes(id, o, s, sig),
-      loadEpisodeCurve: (id, o, sig) => client.getEpisodeCurve(id, o, s, sig),
-      loadEpisodeBreakdown: (id, o, sig) => client.getEpisodeBreakdown(id, o, s, sig),
-      loadRollouts: (id, o, sig) => client.listRunRollouts(id, o, s, sig),
-      loadRollout: (id, i, sig) => client.getRunRollout(id, i, s, sig),
-      loadCompletions: (id, o, sig) => client.listRunCompletions(id, o, s, sig),
-      loadCompletion: (id, i, sig) => client.getRunCompletion(id, i, s, sig),
-      loadCompletionStats: (id, o, sig) => client.getCompletionStats(id, o, s, sig),
-      loadTable: (id, o, sig) => client.getRunTable(id, o, s, sig),
-      loadMedia: (id, o, sig) => client.listRunMedia(id, o, s, sig),
-      loadBlob: (id, d, sig) => client.fetchRunBlob(id, d, s, sig),
+    const runDetail = {
+      loadRun: (id: string, sig: AbortSignal) => client.getRun(id, s, sig),
+      loadSeries: (id: string, o: T.RunSeriesOptions, sig: AbortSignal) => client.getRunSeries(id, o, s, sig),
+      loadHistograms: (id: string, o: T.RunHistogramsOptions, sig: AbortSignal) =>
+        client.getRunHistograms(id, o, s, sig),
+      loadEpisodes: (id: string, o: T.RunEpisodesOptions, sig: AbortSignal) => client.listRunEpisodes(id, o, s, sig),
+      loadEpisodeCurve: (id: string, o: T.EpisodeCurveOptions, sig: AbortSignal) =>
+        client.getEpisodeCurve(id, o, s, sig),
+      loadEpisodeBreakdown: (id: string, o: T.EpisodeBreakdownOptions, sig: AbortSignal) =>
+        client.getEpisodeBreakdown(id, o, s, sig),
+      loadRollouts: (id: string, o: T.RunRolloutsOptions, sig: AbortSignal) => client.listRunRollouts(id, o, s, sig),
+      loadRollout: (id: string, itemId: string, sig: AbortSignal) => client.getRunRollout(id, itemId, s, sig),
+      loadCompletions: (id: string, o: T.RunCompletionsOptions, sig: AbortSignal) =>
+        client.listRunCompletions(id, o, s, sig),
+      loadCompletion: (id: string, itemId: string, sig: AbortSignal) => client.getRunCompletion(id, itemId, s, sig),
+      loadCompletionStats: (id: string, o: T.CompletionStatsOptions, sig: AbortSignal) =>
+        client.getCompletionStats(id, o, s, sig),
+      loadTable: (id: string, o: T.RunTableOptions, sig: AbortSignal) => client.getRunTable(id, o, s, sig),
+      loadMedia: (id: string, o: T.RunMediaOptions, sig: AbortSignal) => client.listRunMedia(id, o, s, sig),
+      loadBlob: (id: string, digest: string, sig: AbortSignal) => client.fetchRunBlob(id, digest, s, sig),
     };
-    const infDetail: InfDetailApi = {
-      loadDetail: (id, sig) => g(() => client.getInferenceDeployment(id, 50, sig)),
+    const infDetail = {
+      loadDetail: (id: string, sig?: AbortSignal) => g(() => client.getInferenceDeployment(id, 50, sig)),
       loadShapes: wfCommon.loadShapes,
-      onUpdate: (id, p) => g(() => client.updateInferenceDeployment(id, p)),
-      onScale: (id, i) => g(() => client.scaleInferenceDeployment(id, i)),
-      onPause: (id) => g(() => client.pauseInferenceDeployment(id)),
-      onResume: (id) => g(() => client.resumeInferenceDeployment(id)),
-      onDelete: (id) => g(() => client.deleteInferenceDeployment(id)),
-      onRevealKey: (id) => g(() => client.revealInferenceApiKey(id)),
-      onRotateKey: (id) => g(() => client.rotateInferenceApiKey(id)),
-      onDrainReplica: (id, r, reason) => g(() => client.drainInferenceReplica(id, r, reason)),
+      onUpdate: (id: string, p: T.InferenceDeploymentUpdateRequest) => g(() => client.updateInferenceDeployment(id, p)),
+      onScale: (id: string, input: T.InferenceDeploymentScaleRequest) =>
+        g(() => client.scaleInferenceDeployment(id, input)),
+      onPause: (id: string) => g(() => client.pauseInferenceDeployment(id)),
+      onResume: (id: string) => g(() => client.resumeInferenceDeployment(id)),
+      onDelete: (id: string) => g(() => client.deleteInferenceDeployment(id)),
+      onRevealKey: (id: string) => g(() => client.revealInferenceApiKey(id)),
+      onRotateKey: (id: string) => g(() => client.rotateInferenceApiKey(id)),
+      onDrainReplica: (id: string, replicaId: string, reason?: string) =>
+        g(() => client.drainInferenceReplica(id, replicaId, reason)),
     };
-    const renderEasyDeL = (i: T.EasyDeLRenderRequest, sig?: AbortSignal) =>
-      g(() => client.renderEasyDeLWorkflow(i, s, sig));
+    const renderEasyDeL = (input: T.EasyDeLRenderRequest, sig?: AbortSignal) =>
+      g(() => client.renderEasyDeLWorkflow(input, s, sig));
+    const validateEasyDeL = (input: T.EasyDeLValidateRequest, sig?: AbortSignal) =>
+      g(() => client.validateEasyDeLWorkflow(input, s, sig));
+    const createWorkflow = (input: T.WorkflowCreateRequest) => g(() => client.createWorkflow(input, s));
     const patchWorkflow = (id: string, p: T.WorkflowPatchRequest) => g(() => client.updateWorkflow(id, p, s));
-    const forkWorkflow = (id: string) => g(() => client.forkWorkflow(id, {}, s));
     return {
       wfCommon,
       notes,
       runDetail,
       infDetail,
-      forkWorkflow,
       loadUsage: (sig: AbortSignal) => g(() => client.getProjectUsage(s, sig)),
       loadPools: (sig: AbortSignal) => g(() => client.listCapacityPools(s, sig)),
       loadWarmth: (sig: AbortSignal) => g(() => client.getWarmth(s, sig)),
@@ -895,10 +911,10 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
         typeof client.getGovernanceSummary === "function" ? client.getGovernanceSummary(sig) : Promise.resolve(null),
       loadRuns: (sig: AbortSignal) => client.listRuns({}, s, sig),
       loadFeed: (sig: AbortSignal) => client.getCollaborationFeed(30, s, sig),
-      compareRuns: (i: T.RunCompareInput, sig: AbortSignal) => client.compareRuns(i, s, sig),
-      updateRunSharing: (id: string, p: T.RunSharingPatch) => client.updateRunSharing(id, p, s),
+      compareRuns: (input: T.RunCompareInput, sig: AbortSignal) => client.compareRuns(input, s, sig),
+      updateRunSharing: (runId: string, p: T.RunSharingPatch) => client.updateRunSharing(runId, p, s),
       loadExperiments: (sig?: AbortSignal) => client.listExperiments({}, s, sig),
-      createExperiment: (i: T.ExperimentCreateInput) => client.createExperiment(i, s),
+      createExperiment: (input: T.ExperimentCreateInput) => client.createExperiment(input, s),
       updateExperiment: (id: string, p: T.ExperimentUpdatePatch) => client.updateExperiment(id, p, s),
       deleteExperiment: (id: string) => client.deleteExperiment(id, s),
       loadLeaderboard: (id: string, sig: AbortSignal) => client.getExperimentLeaderboard(id, s, sig),
@@ -915,13 +931,14 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
         renderWorkflow: renderEasyDeL,
         onPatchWorkflow: patchWorkflow,
         onDeleteWorkflow: (id: string, hard = false) => g(() => client.deleteWorkflow(id, hard, s)),
-        onForkWorkflow: forkWorkflow,
+        onForkWorkflow: (id: string) => g(() => client.forkWorkflow(id, {}, s)),
         onLaunchWorkflow: wfCommon.onLaunchWorkflow,
         loadShapes: wfCommon.loadShapes,
       },
+      forkWorkflow: (id: string) => g(() => client.forkWorkflow(id, {}, s)),
       loadCatalog: (sig?: AbortSignal) => g(() => client.getEasyDeLCatalog(sig)),
       loadEvaluations: (o?: { limit?: number }, sig?: AbortSignal) => g(() => client.listEvaluations(o, s, sig)),
-      kickoffEvaluation: (i: T.EvalKickoffRequest) => g(() => client.kickoffEvaluation(i, s)),
+      kickoffEvaluation: (input: T.EvalKickoffRequest) => g(() => client.kickoffEvaluation(input, s)),
       loadResearchPlans: (sig: AbortSignal) => g(() => client.listResearchPlans(undefined, sig)),
       loadResearchPlan: (id: string, sig: AbortSignal) => g(() => client.getResearchPlan(id, sig)),
       approveResearchPlan: (id: string) => g(() => client.approveResearchPlan(id)),
@@ -930,18 +947,18 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
         typeof client.listInferenceDeployments === "function"
           ? g(() => client.listInferenceDeployments(capabilities.manageFleet ? null : s, sig))
           : Promise.resolve([]),
-      createInferenceDeployment: (i: T.InferenceDeploymentCreateRequest) =>
-        g(() => client.createInferenceDeployment(i, s)),
+      createInferenceDeployment: (input: T.InferenceDeploymentCreateRequest) =>
+        g(() => client.createInferenceDeployment(input, s)),
       easydelBridge:
         typeof client.getEasyDeLCatalog === "function"
           ? ({
               getCatalog: (sig) => client.getEasyDeLCatalog(sig),
               getTrainerSchema: (id, sig) => client.getEasyDeLTrainerSchema(id, sig),
-              validate: (i, sig) => g(() => client.validateEasyDeLWorkflow(i, s, sig)),
+              validate: validateEasyDeL,
               render: renderEasyDeL,
               listWorkflows: (sig) => client.listWorkflows({ limit: 50 }, s, sig),
               getWorkflow: wfCommon.loadWorkflowDetail,
-              createWorkflow: (i) => g(() => client.createWorkflow(i, s)),
+              createWorkflow,
               updateWorkflow: patchWorkflow,
               launchWorkflow: wfCommon.onLaunchWorkflow,
             } satisfies EasyDeLSubmitBridge)
@@ -949,8 +966,8 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
     };
   }, [capabilities.manageFleet, client, fleetOrg, fleetProject, withAuthorityRefresh]);
 
-  const explainOrg = ui.selectedWorkload?.org ?? fleetOrg;
-  const explainProject = ui.selectedWorkload?.project ?? fleetProject;
+  const explainOrg = selectedWorkload?.org ?? fleetOrg;
+  const explainProject = selectedWorkload?.project ?? fleetProject;
   const wlDetailApi = useMemo(() => {
     const s = { orgId: explainOrg, projectId: explainProject };
     return {
@@ -959,7 +976,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
     };
   }, [client, explainOrg, explainProject, withAuthorityRefresh]);
 
-  const followedId = ui.selectedWorkload?.id;
+  const followedId = selectedWorkload?.id;
   const followWorkloadLogs = useCallback(
     (handlers: LogFollowHandlers, signal: AbortSignal) =>
       followedId
@@ -969,31 +986,33 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
   );
 
   const browserId = identityProvider();
-  const baseId: Oidc.AuthIdentity | undefined =
+  const baseId: AuthIdentity | undefined =
     browserId ??
     (authority?.subject
       ? {
           displayName: authority.displayName ?? authority.subject,
           detail: "",
-          mode: Oidc.isOidcConfigured() ? "oidc" : "development",
+          mode: isOidcConfigured() ? "oidc" : "development",
           roles: [],
-          scope: Oidc.configuredScope(),
+          scope: configuredScope(),
           capabilities,
         }
       : undefined);
-  const identity: Oidc.AuthIdentity | undefined = baseId && {
-    ...baseId,
-    displayName: authority?.displayName ?? baseId.displayName ?? authority?.subject ?? "Authenticated user",
-    detail: selectedScope
-      ? `${selectedScope.orgId}/${selectedScope.projectId}${selectedScope.roles.length ? ` · ${selectedScope.roles.join(", ")}` : ""}`
-      : "Authority pending server verification",
-    roles: selectedScope?.roles ?? [],
-    scope: selectedScope ?? baseId.scope,
-    capabilities,
-  };
+  const identity: AuthIdentity | undefined = baseId
+    ? {
+        ...baseId,
+        displayName: authority?.displayName ?? baseId.displayName ?? authority?.subject ?? "Authenticated user",
+        detail: selectedScope
+          ? `${selectedScope.orgId}/${selectedScope.projectId}${selectedScope.roles.length ? ` · ${selectedScope.roles.join(", ")}` : ""}`
+          : "Authority pending server verification",
+        roles: selectedScope?.roles ?? [],
+        scope: selectedScope ?? baseId.scope,
+        capabilities,
+      }
+    : undefined;
 
-  const detailCaps = ui.selectedWorkload
-    ? capsFor(ui.detailAuthority ?? authority, ui.selectedWorkload.org, ui.selectedWorkload.project)
+  const detailCaps = selectedWorkload
+    ? capsFor(detailAuthority ?? authority, selectedWorkload.org, selectedWorkload.project)
     : capabilities;
   const canOpenRuns = sectionAvailability.runs !== false;
   const canOpenWorkflows = sectionAvailability.workflows !== false;
@@ -1001,27 +1020,26 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
   const hasFn = (k: keyof EyvanApiClient) => typeof client[k] === "function";
 
   const renderRouteContent = (): ReactNode => {
-    if (ui.error)
-      return <ErrorState message={ui.error} onRetry={() => void refreshDashboard(desiredScopeRef.current)} />;
+    if (error) return <ErrorState message={error} onRetry={() => void refreshDashboard(desiredScopeRef.current)} />;
     if (!data) return <LoadingState />;
     if ("workloadId" in activeRoute) {
-      if (ui.detailFailure?.workloadId === activeRoute.workloadId) {
+      if (detailFailure?.workloadId === activeRoute.workloadId) {
         return (
           <ErrorState
-            message={ui.detailFailure.error.message}
+            message={detailFailure.error.message}
             onRetry={() => {
-              patchUi({ selectedWorkload: null });
+              setSelectedWorkload(null);
               setDetailFail(null);
             }}
           />
         );
       }
-      if (ui.loadingDetail || ui.selectedWorkload?.id !== activeRoute.workloadId) return <LoadingState />;
+      if (loadingDetail || selectedWorkload?.id !== activeRoute.workloadId) return <LoadingState />;
       return (
         <WorkloadDetailPage
-          workload={ui.selectedWorkload}
+          workload={selectedWorkload}
           onBack={() => goTo("workloads")}
-          onAction={(a) => void operateWorkload(a)}
+          onAction={(a: "cancel" | "checkpoint" | "retry" | "kick") => void operateWorkload(a)}
           canOperate={detailCaps.operateWorkloads}
           {...wlDetailApi}
           followLogs={followWorkloadLogs}
@@ -1030,18 +1048,6 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
         />
       );
     }
-    const wfNav = {
-      onOpenWorkflow: openWorkflow,
-      onOpenWorkload: openWorkload,
-      onNotify: notify,
-      canSubmit: capabilities.submitWorkloads,
-      refreshRevision: ui.auxRev,
-    };
-    const runNav = {
-      onOpenRun: canOpenRuns ? openRun : undefined,
-      onCompareRuns: canOpenRuns ? openCompare : undefined,
-    };
-    const serveSubmit = () => openSubmit({ initialTab: "easydel", initialMode: "serve" });
     switch (activeRoute.section) {
       case "runs":
         return "compareIds" in activeRoute ? (
@@ -1052,7 +1058,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
             loadRuns={api.loadRuns}
             onBack={() => goTo("runs")}
             onOpenRun={openRun}
-            refreshRevision={ui.auxRev}
+            refreshRevision={auxRev}
           />
         ) : "runId" in activeRoute ? (
           <RunDetailPage
@@ -1074,7 +1080,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
             onCreateNote={hasFn("createNote") ? api.notes.onCreateNote : undefined}
             onDeleteNote={hasFn("deleteNote") ? api.notes.onDeleteNote : undefined}
             onNotify={notify}
-            refreshRevision={ui.auxRev}
+            refreshRevision={auxRev}
           />
         ) : (
           <RunsPage
@@ -1084,7 +1090,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
             onCompareRuns={openCompare}
             onOpenExperiment={openExperiment}
             currentSubject={authority?.subject}
-            refreshRevision={ui.auxRev}
+            refreshRevision={auxRev}
           />
         );
       case "experiments":
@@ -1102,7 +1108,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
             currentSubject={authority?.subject}
             canAdminister={canAdmin}
             onNotify={notify}
-            refreshRevision={ui.auxRev}
+            refreshRevision={auxRev}
           />
         ) : (
           <ExperimentsPage
@@ -1111,7 +1117,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
             onCreateExperiment={api.createExperiment}
             onOpenExperiment={openExperiment}
             onOpenRun={openRun}
-            refreshRevision={ui.auxRev}
+            refreshRevision={auxRev}
           />
         );
       case "research":
@@ -1126,13 +1132,13 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
             stop={api.stopResearchPlan}
             currentSubject={authority?.subject}
             canAdminister={capabilities.manageFleet}
-            refreshRevision={ui.auxRev}
+            refreshRevision={auxRev}
           />
         ) : (
           <ResearchPage
             loadPlans={api.loadResearchPlans}
             onOpenPlan={(planId) => navigate({ section: "research", planId })}
-            refreshRevision={ui.auxRev}
+            refreshRevision={auxRev}
           />
         );
       case "workflows":
@@ -1151,18 +1157,27 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
               })
             }
             {...api.wfDetail}
-            {...wfNav}
-            {...runNav}
             onBack={() => goTo("workflows")}
+            onOpenWorkflow={openWorkflow}
+            onOpenWorkload={openWorkload}
+            onOpenRun={canOpenRuns ? openRun : undefined}
+            onCompareRuns={canOpenRuns ? openCompare : undefined}
             onEditInGraph={editWorkflow}
+            onNotify={notify}
+            canSubmit={capabilities.submitWorkloads}
+            refreshRevision={auxRev}
           />
         ) : (
           <WorkflowsPage
             {...api.wfCommon}
-            {...wfNav}
             onForkWorkflow={api.forkWorkflow}
+            onOpenWorkflow={openWorkflow}
             onCreateWorkflow={() => openSubmit({ initialTab: "easydel" })}
             onEditWorkflow={editWorkflow}
+            onOpenWorkload={openWorkload}
+            onNotify={notify}
+            canSubmit={capabilities.submitWorkloads}
+            refreshRevision={auxRev}
           />
         );
       case "inference":
@@ -1178,10 +1193,14 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
           <InferencePage
             workloads={data.workloads}
             {...api.wfCommon}
-            {...wfNav}
-            onCreateServeWorkflow={serveSubmit}
+            onCreateServeWorkflow={() => openSubmit({ initialTab: "easydel", initialMode: "serve" })}
             onEditWorkflow={editWorkflow}
+            onOpenWorkflow={openWorkflow}
+            onOpenWorkload={openWorkload}
             onAttachEvals={(target) => navigate({ section: "evaluations", ...target })}
+            onNotify={notify}
+            canSubmit={capabilities.submitWorkloads}
+            refreshRevision={auxRev}
             loadInferenceDeployments={api.loadInferenceDeployments}
             onCreateInferenceDeployment={api.createInferenceDeployment}
             onOpenInferenceDeployment={(deploymentId) => navigate({ section: "inference", deploymentId })}
@@ -1202,9 +1221,14 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
             loadShapes={api.wfCommon.loadShapes}
             loadExperiments={hasFn("listExperiments") ? api.loadExperiments : undefined}
             onKickoffEvaluation={api.kickoffEvaluation}
-            onCreateServeWorkflow={serveSubmit}
-            {...wfNav}
-            {...runNav}
+            onCreateServeWorkflow={() => openSubmit({ initialTab: "easydel", initialMode: "serve" })}
+            onOpenWorkflow={openWorkflow}
+            onOpenWorkload={openWorkload}
+            onOpenRun={canOpenRuns ? openRun : undefined}
+            onCompareRuns={canOpenRuns ? openCompare : undefined}
+            onNotify={notify}
+            canSubmit={capabilities.submitWorkloads}
+            refreshRevision={auxRev}
           />
         );
       case "workloads":
@@ -1233,11 +1257,11 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
             }
             onStopFleet={capabilities.manageFleet ? (n) => runFleetOp((s) => client.disableFleet(n, s)) : undefined}
             attachmentClient={
-              capabilities.manageFleet && (client.forceDemo || Oidc.localAttachmentsAvailable()) ? client : undefined
+              capabilities.manageFleet && (client.forceDemo || localAttachmentsAvailable()) ? client : undefined
             }
             initScriptClient={capabilities.manageFleet ? client : undefined}
             loadPools={api.loadPools}
-            refreshRevision={ui.auxRev}
+            refreshRevision={auxRev}
           />
         );
       case "capacity":
@@ -1250,7 +1274,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
           />
         );
       case "billing":
-        return <BillingPage loadBilling={api.loadBilling} loadUsage={api.loadUsage} refreshRevision={ui.auxRev} />;
+        return <BillingPage loadBilling={api.loadBilling} loadUsage={api.loadUsage} refreshRevision={auxRev} />;
       case "budgets":
         return (
           <BudgetsPage
@@ -1273,7 +1297,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
         return (
           <SettingsPage
             client={client}
-            teamMode={Oidc.isTeamMode()}
+            teamMode={isTeamMode()}
             canManageFleet={capabilities.manageFleet}
             defaultOrg={fleetOrg}
             defaultProject={fleetProject}
@@ -1290,7 +1314,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
             loadGovernanceSummary={
               capabilities.manageFleet && hasFn("getGovernanceSummary") ? api.loadGovernanceSummary : undefined
             }
-            refreshRevision={ui.auxRev}
+            refreshRevision={auxRev}
             onOpenWorkload={openWorkload}
             onShowWorkloads={() => goTo("workloads")}
             onShowAudit={sectionAvailability.audit === false ? undefined : () => goTo("audit")}
@@ -1301,7 +1325,7 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
   };
 
   const assistantElement =
-    ui.assistantMounted || dock.open ? (
+    assistantMounted || dock.open ? (
       <Suspense
         fallback={
           dock.open ? (
@@ -1323,10 +1347,10 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
           onWidthChange={dock.setWidth}
           onClose={() => dock.setOpen(false)}
           canAdminister={capabilities.manageFleet}
-          teamMode={Oidc.isTeamMode()}
+          teamMode={isTeamMode()}
           onOpenSettings={sectionAvailability.settings ? () => goTo("settings") : undefined}
           onOpenWorkload={openWorkload}
-          providersRevision={ui.providersRev}
+          providersRevision={providersRev}
           currentSubject={authority?.subject}
         />
       </Suspense>
@@ -1336,8 +1360,8 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
     <>
       <Shell
         route={activeRoute}
-        mobileNavigationOpen={ui.mobileNavOpen}
-        onMobileNavigationChange={(mobileNavOpen) => patchUi({ mobileNavOpen })}
+        mobileNavigationOpen={mobileNavOpen}
+        onMobileNavigationChange={setMobileNavOpen}
         onNavigate={goTo}
         onSubmit={() => openSubmit()}
         onRefresh={() => void refreshDashboard(desiredScopeRef.current)}
@@ -1358,40 +1382,40 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
         scopes={selectableScopes(authority?.scopes ?? [], selectedScope)}
         selectedScope={selectedScope ?? undefined}
         onScopeChange={selectScope}
-        onLogout={identity?.mode === "development" && !Oidc.isTeamSession() ? undefined : () => void Oidc.logout()}
+        onLogout={identity?.mode === "development" && !isTeamSession() ? undefined : () => void logout()}
         assistantOpen={dock.open}
         assistantWidth={dock.width}
         onToggleAssistant={dock.toggle}
         assistantDock={assistantElement}
       >
         <Fragment key={scopeIdentity}>
-          {ui.refreshWarning && (
+          {refreshWarning && (
             <ErrorCard
               compact
               tone="warning"
               role="status"
               title="Live refresh delayed"
-              summary={ui.refreshWarning}
-              error={ui.refreshWarning}
+              summary={refreshWarning}
+              error={refreshWarning}
               className="app-refresh-warning"
               actions={[{ label: "Retry", onClick: () => void refreshDashboard(desiredScopeRef.current) }]}
-              onDismiss={() => patchUi({ refreshWarning: null })}
+              onDismiss={() => setRefreshWarning(null)}
               onCopied={notify}
             />
           )}
-          {ui.submissionAck && (
+          {submissionAck && (
             <div className="submission-acknowledgement" role="status" aria-live="polite">
               <CheckCircle2 size={18} aria-hidden="true" />
               <span>
                 <strong>Workload submitted</strong>
-                {ui.submissionAck.name} ({ui.submissionAck.id}) was accepted for {ui.submissionAck.orgId}/
-                {ui.submissionAck.projectId}. This role cannot read workload detail.
+                {submissionAck.name} ({submissionAck.id}) was accepted for {submissionAck.orgId}/
+                {submissionAck.projectId}. This role cannot read workload detail.
               </span>
               <button
                 className="icon-button icon-button-small"
                 type="button"
                 aria-label="Dismiss submission acknowledgement"
-                onClick={() => patchUi({ submissionAck: null })}
+                onClick={() => setSubmissionAck(null)}
               >
                 <X size={15} />
               </button>
@@ -1406,50 +1430,46 @@ export default function App({ client = apiClient, identityProvider = Oidc.curren
           </ErrorBoundary>
         </Fragment>
       </Shell>
-      {ui.submit &&
+      {submitInteraction &&
         capabilities.submitWorkloads &&
         selectedScope &&
-        scopeKey(selectedScope) === scopeKey(ui.submit.scope) && (
+        scopeKey(selectedScope) === scopeKey(submitInteraction.scope) && (
           <SubmitWorkloadModalCore
-            key={`${scopeKey(ui.submit.scope)}:${ui.submit.id}`}
+            key={`${scopeKey(submitInteraction.scope)}:${submitInteraction.id}`}
             StudioComponent={EasyDeLSubmitStudio}
             open
-            project={ui.submit.scope.projectId}
-            shapes={ui.shapes.shapes}
-            loadingShapes={ui.shapes.loading}
-            shapesError={ui.shapes.error}
-            onClose={() => closeSubmit(ui.submit!.id)}
-            onSubmit={(input) => submitWorkload(input, ui.submit!)}
+            project={submitInteraction.scope.projectId}
+            shapes={shapesState.shapes}
+            loadingShapes={shapesState.loading}
+            shapesError={shapesState.error}
+            onClose={() => closeSubmit(submitInteraction.id)}
+            onSubmit={(input) => submitWorkload(input, submitInteraction)}
             easydelBridge={api.easydelBridge}
-            initialTab={ui.submit.initialTab}
-            initialMode={ui.submit.initialMode}
-            editingWorkflow={ui.submit.editingWorkflow}
+            initialTab={submitInteraction.initialTab}
+            initialMode={submitInteraction.initialMode}
+            editingWorkflow={submitInteraction.editingWorkflow}
             onWorkflowSaved={(saved, launched) => {
-              patchUi((p) => ({ auxRev: p.auxRev + 1 }));
-              notify(
-                launched
-                  ? `Saved & launched ${saved.name} (v${saved.latest_version})`
-                  : `Saved workflow ${saved.name} (v${saved.latest_version})`,
-              );
-              if (launched) openWorkload(launched.id);
-              else openWorkflow(saved.id);
+              setAuxRev((r) => r + 1);
+              if (launched) {
+                notify(`Saved & launched ${saved.name} (v${saved.latest_version})`);
+                openWorkload(launched.id);
+              } else {
+                notify(`Saved workflow ${saved.name} (v${saved.latest_version})`);
+                openWorkflow(saved.id);
+              }
             }}
           />
         )}
-      {ui.toast && (
-        <div className={`toast ${ui.toast.error ? "toast-error" : ""}`} role={ui.toast.error ? "alert" : "status"}>
-          {ui.toast.error ? (
-            <AlertTriangle size={17} aria-hidden="true" />
-          ) : (
-            <CheckCircle2 size={17} aria-hidden="true" />
-          )}
-          <span>{ui.toast.message}</span>
+      {toast && (
+        <div className={`toast ${toast.error ? "toast-error" : ""}`} role={toast.error ? "alert" : "status"}>
+          {toast.error ? <AlertTriangle size={17} aria-hidden="true" /> : <CheckCircle2 size={17} aria-hidden="true" />}
+          <span>{toast.message}</span>
           <button
             className="icon-button icon-button-small"
             type="button"
             aria-label="Dismiss notification"
             title="Dismiss"
-            onClick={() => patchUi({ toast: null })}
+            onClick={() => setToast(null)}
           >
             <X size={15} />
           </button>
