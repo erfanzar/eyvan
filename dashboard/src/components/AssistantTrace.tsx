@@ -3,12 +3,11 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import * as Ic from "lucide-react";
+import { AlertTriangle, Brain, ChevronRight, LoaderCircle, Wrench } from "lucide-react";
 import { useState } from "react";
 
 import { AssistantMarkdown } from "./AssistantMarkdown";
 import { argumentSummary, traceLabel, type AssistantAnswer, type ToolStatus, type TraceEntry } from "./assistantStream";
-import * as U from "./ui";
 
 const STATUS_WORD: Record<ToolStatus, string> = {
   running: "running",
@@ -31,12 +30,12 @@ function ToolRow({ entry }: { entry: Extract<TraceEntry, { kind: "tool" }> }) {
         title={args || entry.name}
         onClick={() => setOpen((v) => !v)}
       >
-        {U.ico(Ic.ChevronRight, 11, "dock-tool-chevron")}
-        {U.ico(Ic.Wrench, 11)}
+        <ChevronRight className="dock-tool-chevron" size={11} aria-hidden="true" />
+        <Wrench size={11} aria-hidden="true" />
         <span className="dock-tool-name">{entry.name}</span>
         {args && <span className="dock-tool-args">{args}</span>}
         <span className="dock-tool-status" aria-hidden="true">
-          {entry.status === "running" ? <Ic.LoaderCircle className="spin" size={11} /> : STATUS_MARK[entry.status]}
+          {entry.status === "running" ? <LoaderCircle className="spin" size={11} /> : STATUS_MARK[entry.status]}
         </span>
       </button>
       {open && (
@@ -56,8 +55,8 @@ function ThinkingBlock({ text }: { text: string }) {
   return (
     <li className="dock-thinking">
       <button type="button" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        {U.ico(Ic.ChevronRight, 11, "dock-tool-chevron")}
-        {U.ico(Ic.Brain, 11)}
+        <ChevronRight className="dock-tool-chevron" size={11} aria-hidden="true" />
+        <Brain size={11} aria-hidden="true" />
         Thinking
       </button>
       {open && <p>{text}</p>}
@@ -65,21 +64,23 @@ function ThinkingBlock({ text }: { text: string }) {
   );
 }
 
-const TraceList = ({ answer }: { answer: AssistantAnswer }) => (
-  <ul className="dock-trace" aria-label="Assistant steps">
-    {answer.trace.map((e, i) =>
-      e.kind === "tool" ? (
-        <ToolRow key={`tool-${e.id}-${i}`} entry={e} />
-      ) : e.kind === "thinking" ? (
-        <ThinkingBlock key={`thinking-${i}`} text={e.text} />
-      ) : (
-        <li key={`narration-${i}`} className="dock-narration">
-          <AssistantMarkdown text={e.text} />
-        </li>
-      ),
-    )}
-  </ul>
-);
+function TraceList({ answer }: { answer: AssistantAnswer }) {
+  return (
+    <ul className="dock-trace" aria-label="Assistant steps">
+      {answer.trace.map((entry, i) =>
+        entry.kind === "tool" ? (
+          <ToolRow key={`tool-${entry.id}-${i}`} entry={entry} />
+        ) : entry.kind === "thinking" ? (
+          <ThinkingBlock key={`thinking-${i}`} text={entry.text} />
+        ) : (
+          <li key={`narration-${i}`} className="dock-narration">
+            <AssistantMarkdown text={entry.text} />
+          </li>
+        ),
+      )}
+    </ul>
+  );
+}
 
 export function AnswerView({ answer }: { answer: AssistantAnswer }) {
   const [expanded, setExpanded] = useState(false);
@@ -87,13 +88,13 @@ export function AnswerView({ answer }: { answer: AssistantAnswer }) {
   const content = answer.content || (answer.status === "done" ? "(no answer)" : "");
   return (
     <div
-      className={U.cx("dock-message dock-message-assistant", streaming && "dock-answer-streaming")}
+      className={`dock-message dock-message-assistant ${streaming ? "dock-answer-streaming" : ""}`}
       data-testid="assistant-answer"
       aria-busy={streaming}
     >
       {streaming && (
         <div className="dock-step" role="status">
-          {U.ico(Ic.LoaderCircle, 11, "spin")}
+          <LoaderCircle className="spin" size={11} aria-hidden="true" />
           <span>{answer.step ? `Step ${answer.step}/${answer.maxSteps ?? "?"}` : "Working…"}</span>
         </div>
       )}
@@ -108,7 +109,7 @@ export function AnswerView({ answer }: { answer: AssistantAnswer }) {
               aria-expanded={expanded}
               onClick={() => setExpanded((v) => !v)}
             >
-              {U.ico(Ic.ChevronRight, 11, "dock-tool-chevron")}
+              <ChevronRight className="dock-tool-chevron" size={11} aria-hidden="true" />
               {traceLabel(answer)}
             </button>
             {expanded && <TraceList answer={answer} />}
@@ -118,7 +119,7 @@ export function AnswerView({ answer }: { answer: AssistantAnswer }) {
       {answer.status === "stopped" && <span className="dock-answer-note">Stopped</span>}
       {answer.status === "error" && (
         <div className="dock-inline-error" role="alert">
-          {U.ico(Ic.AlertTriangle, 13)}
+          <AlertTriangle size={13} aria-hidden="true" />
           <span>{answer.error}</span>
         </div>
       )}

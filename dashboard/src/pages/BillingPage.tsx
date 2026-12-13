@@ -11,7 +11,7 @@ import { useTableSort } from "../components/ui";
 import { formatSpend } from "../lib/format";
 import { usePolledResource } from "../lib/usePolledResource";
 import type { BillingReport, ProjectUsage } from "../types";
-import * as S from "../components/ui";
+import * as S from "./ConnectAgentPanel";
 
 type SortKey = "subject" | "workloads" | "acceleratorHours" | "runningSeconds" | "settledCost";
 

@@ -11,7 +11,7 @@ import { Panel } from "../components/ui";
 import { formatMoney, formatRelativeTime, percent } from "../lib/format";
 import { usePolledResource } from "../lib/usePolledResource";
 import type * as T from "../types";
-import * as S from "../components/ui";
+import * as S from "./ConnectAgentPanel";
 
 interface OverviewPageProps {
   overview: T.OverviewData;

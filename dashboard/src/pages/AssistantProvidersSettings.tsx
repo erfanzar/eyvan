@@ -9,7 +9,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type FormEven
 import { errorMessage } from "../lib/errorDiagnostics";
 import { useAsyncAction, usePolledResource } from "../lib/usePolledResource";
 import type * as T from "../types";
-import * as S from "../components/ui";
+import * as S from "./ConnectAgentPanel";
 
 export interface AssistantSettingsClient {
   listAssistantProviders(signal?: AbortSignal): Promise<T.AssistantProviderList>;
@@ -216,7 +216,7 @@ function ProviderForm({
   const [claudeStatus, setClaudeStatus] = useState<T.ClaudeCodeStatus | null>(null);
   const claudeReady = !claudeCode || Boolean(editing) || Boolean(claudeStatus?.logged_in);
   const keyNeeded = !editing && preset.key_required && !claudeCode;
-  const [form, patch, setF] = S.useForm({
+  const [form, patch, setF] = S.usePatch({
     apiKey: "",
     clearKey: false,
     baseUrl: editing?.base_url ?? preset.base_url,
@@ -445,7 +445,7 @@ function ProviderForm({
               {models.length > 0 && !visible.length && <span className="field-hint">No models match.</span>}
             </div>
             <div className="form-grid form-grid-two">
-              {S.fieldSel("Default model", chosenDefault, setF("defaultModel"), checked, {
+              {S.sel("Default model", chosenDefault, setF("defaultModel"), checked, {
                 disabled: busy || !checked.length,
               })}
               <div className="field">
@@ -513,7 +513,7 @@ export function AssistantProvidersSettings({
   assignLocation?: (url: string) => void;
   claudeCodePollMs?: number;
 }) {
-  const [st, patchSt] = S.useForm({
+  const [st, patchSt] = S.usePatch({
     mode: { kind: "list" } as Mode,
     notice: null as string | null,
     busyId: null as string | null,
