@@ -28,6 +28,7 @@ import {
 } from "react";
 
 import { errorMessage } from "../lib/errorDiagnostics";
+import { usePolledResource } from "../lib/usePolledResource";
 import type {
   AssistantChatStreamInput,
   AssistantConversation,
@@ -40,8 +41,9 @@ import type {
   TeamRequest,
 } from "../types";
 import { AssistantHistory, type AssistantHistoryClient } from "./AssistantHistory";
-import { ResearchPlanCard } from "./ResearchPlanCard";
 import { AnswerView } from "./AssistantTrace";
+import { ResearchPlanCard } from "./ResearchPlanCard";
+import { DOCK_MAX_WIDTH, DOCK_MIN_WIDTH } from "./assistantDockState";
 import {
   answerFromSaved,
   applyStreamEvent,
@@ -49,9 +51,8 @@ import {
   streamingAnswer,
   type AssistantAnswer,
 } from "./assistantStream";
-import { DOCK_MAX_WIDTH, DOCK_MIN_WIDTH } from "./assistantDockState";
+import * as U from "./ui";
 
-/** Methods the dock calls -- always as `client.method(...)`: the real class needs its `this`. */
 export interface AssistantDockClient extends AssistantHistoryClient {
   listAssistantProviders(signal?: AbortSignal): Promise<AssistantProviderList>;
   assistantChatStream(
@@ -61,10 +62,8 @@ export interface AssistantDockClient extends AssistantHistoryClient {
   ): Promise<void>;
   getAssistantConversation(id: string, signal?: AbortSignal): Promise<AssistantConversation>;
   submitAssistantDraft(draft: AssistantDraft): Promise<{ id: string }>;
-  /** Research plans are approved or stopped as a whole; never submitted as drafts. */
   approveResearchPlan(planId: string): Promise<ResearchPlan>;
   stopResearchPlan(planId: string, reason?: string): Promise<ResearchPlan>;
-  /** Current state of a plan, so a card reopened from a saved chat is not stale. */
   getResearchPlan?(planId: string, signal?: AbortSignal): Promise<ResearchPlan>;
   listTeamRequests(signal?: AbortSignal): Promise<TeamRequest[]>;
   resolveTeamRequest(
@@ -76,34 +75,20 @@ export interface AssistantDockClient extends AssistantHistoryClient {
 
 export interface AssistantDockProps {
   client: AssistantDockClient;
-  /** False keeps the dock mounted (an answer in flight survives) but hidden. */
   open: boolean;
   width: number;
   onWidthChange: (width: number) => void;
   onClose: () => void;
-  /** Fleet admins configure providers and resolve everyone's requests. */
   canAdminister: boolean;
-  /** Requests exist only on a team-mode plane. */
   teamMode: boolean;
   onOpenSettings?: () => void;
   onOpenWorkload?: (workloadId: string) => void;
-  /** Bumped when Settings changes the providers, so the picker re-reads them. */
   providersRevision?: number;
-  /**
-   * The signed-in subject, when known. Only a plan's owner may approve it; an
-   * unknown subject leaves the decision to the plane (which refuses others).
-   */
   currentSubject?: string;
 }
 
-/**
- * The plane keeps every conversation; the browser remembers only which one was
- * open, so reopening the dock -- or the page -- resumes it.
- */
 export const ACTIVE_CONVERSATION_KEY = "eyvan.assistant.active-conversation";
-/** Where earlier releases cached the whole conversation; cleared on sight. */
 const LEGACY_CONVERSATION_KEY = "eyvan.assistant.conversation";
-/** The last provider/model choice survives across tabs. */
 export const SELECTION_KEY = "eyvan.assistant.selection";
 
 export const STARTERS = [
@@ -120,76 +105,63 @@ export type ChatItem =
   | AssistantAnswer
   | { kind: "draft"; id: string; draft: AssistantDraft; status: DraftStatus; workloadId?: string; error?: string }
   | { kind: "request"; id: string; request: TeamRequest }
-  /** `saved`: restored from a saved conversation, so `plan` is the proposal-time reading. */
   | { kind: "plan"; id: string; plan: ResearchPlanSummary; saved?: boolean };
 
 type Selection = { provider_id: string; model: string };
+type PickerOption = { provider: AssistantProvider; model: string; label: string };
 
 let sequence = 0;
 const nextId = () => `${Date.now().toString(36)}-${(sequence += 1)}`;
-const statusOf = (error: unknown): unknown =>
-  error && typeof error === "object" && "status" in error ? (error as { status?: unknown }).status : undefined;
-const defaultModel = (provider: AssistantProvider) =>
-  provider.models.includes(provider.default_model) ? provider.default_model : (provider.models[0] ?? "");
+const statusOf = (err: unknown) =>
+  err && typeof err === "object" && "status" in err ? (err as { status?: unknown }).status : undefined;
+const defaultModel = (p: AssistantProvider) =>
+  p.models.includes(p.default_model) ? p.default_model : (p.models[0] ?? "");
 
-function readActiveConversation(): string | null {
+const safeStorage = <T,>(fn: () => T, fallback: T): T => {
   try {
+    return fn();
+  } catch {
+    return fallback;
+  }
+};
+const readActiveConversation = () =>
+  safeStorage(() => {
     globalThis.sessionStorage?.removeItem(LEGACY_CONVERSATION_KEY);
     return globalThis.localStorage?.getItem(ACTIVE_CONVERSATION_KEY) || null;
-  } catch {
-    return null;
-  }
-}
+  }, null);
+const writeActiveConversation = (id: string | null) =>
+  safeStorage(
+    () =>
+      id
+        ? globalThis.localStorage?.setItem(ACTIVE_CONVERSATION_KEY, id)
+        : globalThis.localStorage?.removeItem(ACTIVE_CONVERSATION_KEY),
+    undefined,
+  );
+const loadSelection = (): Selection | null =>
+  safeStorage(() => {
+    const p = JSON.parse(globalThis.localStorage?.getItem(SELECTION_KEY) ?? "null") as Selection | null;
+    return p && typeof p.provider_id === "string" && typeof p.model === "string" ? p : null;
+  }, null);
+const saveSelection = (sel: Selection) =>
+  safeStorage(() => globalThis.localStorage?.setItem(SELECTION_KEY, JSON.stringify(sel)), undefined);
 
-function writeActiveConversation(id: string | null): void {
-  try {
-    if (id) globalThis.localStorage?.setItem(ACTIVE_CONVERSATION_KEY, id);
-    else globalThis.localStorage?.removeItem(ACTIVE_CONVERSATION_KEY);
-  } catch {
-    // Resuming the last chat is a convenience; the plane still has it.
-  }
-}
-
-function loadSelection(): Selection | null {
-  try {
-    const parsed = JSON.parse(globalThis.localStorage?.getItem(SELECTION_KEY) ?? "null") as Selection | null;
-    return parsed && typeof parsed.provider_id === "string" && typeof parsed.model === "string" ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function saveSelection(selection: Selection): void {
-  try {
-    globalThis.localStorage?.setItem(SELECTION_KEY, JSON.stringify(selection));
-  } catch {
-    // Remembering the model is a convenience.
-  }
-}
-
-/** A saved conversation as dock items: finished answers with their trace, drafts as undecided cards. */
 export function itemsFromConversation(conversation: AssistantConversation): ChatItem[] {
-  return conversation.messages.flatMap((saved): ChatItem[] => {
-    if (saved.role === "user") return [{ kind: "user", id: saved.id, content: saved.content }];
-    return [
-      answerFromSaved(saved),
-      ...(saved.drafts ?? []).map(
-        (draft, index): ChatItem => ({ kind: "draft", id: `${saved.id}-draft-${index}`, draft, status: "pending" }),
-      ),
-      ...(saved.requests ?? []).map(
-        (request, index): ChatItem => ({ kind: "request", id: `${saved.id}-request-${index}`, request }),
-      ),
-      ...(saved.plans ?? []).map(
-        (plan, index): ChatItem => ({ kind: "plan", id: `${saved.id}-plan-${index}`, plan, saved: true }),
-      ),
-    ];
-  });
-}
-
-interface PickerOption {
-  provider: AssistantProvider;
-  model: string;
-  label: string;
+  return conversation.messages.flatMap((saved): ChatItem[] =>
+    saved.role === "user"
+      ? [{ kind: "user", id: saved.id, content: saved.content }]
+      : [
+          answerFromSaved(saved),
+          ...(saved.drafts ?? []).map(
+            (draft, i): ChatItem => ({ kind: "draft", id: `${saved.id}-draft-${i}`, draft, status: "pending" }),
+          ),
+          ...(saved.requests ?? []).map(
+            (request, i): ChatItem => ({ kind: "request", id: `${saved.id}-request-${i}`, request }),
+          ),
+          ...(saved.plans ?? []).map(
+            (plan, i): ChatItem => ({ kind: "plan", id: `${saved.id}-plan-${i}`, plan, saved: true }),
+          ),
+        ],
+  );
 }
 
 function ModelPicker({
@@ -204,9 +176,9 @@ function ModelPicker({
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
-  const rootRef = useRef<HTMLDivElement>(null);
-  const buttonRef = useRef<HTMLButtonElement>(null);
-  const searchRef = useRef<HTMLInputElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null),
+    buttonRef = useRef<HTMLButtonElement>(null),
+    searchRef = useRef<HTMLInputElement>(null);
   const listId = useId();
 
   const options = useMemo(() => {
@@ -215,29 +187,24 @@ function ModelPicker({
       .flatMap((provider) =>
         provider.models.map((model) => ({ provider, model, label: `${provider.name} · ${model}` })),
       )
-      .filter((option) => !needle || option.label.toLowerCase().includes(needle));
+      .filter((o) => !needle || o.label.toLowerCase().includes(needle));
   }, [providers, query]);
+
   const groups = useMemo(() => {
-    const byProvider = new Map<
-      string,
-      { provider: AssistantProvider; options: Array<PickerOption & { index: number }> }
-    >();
-    options.forEach((option, index) => {
-      const group = byProvider.get(option.provider.id) ?? { provider: option.provider, options: [] };
-      group.options.push({ ...option, index });
-      byProvider.set(option.provider.id, group);
+    const map = new Map<string, { provider: AssistantProvider; options: Array<PickerOption & { index: number }> }>();
+    options.forEach((opt, index) => {
+      const g = map.get(opt.provider.id) ?? { provider: opt.provider, options: [] };
+      g.options.push({ ...opt, index });
+      map.set(opt.provider.id, g);
     });
-    return [...byProvider.values()];
+    return [...map.values()];
   }, [options]);
 
   useEffect(() => {
-    if (!open) {
-      setQuery("");
-      return;
-    }
+    if (!open) return setQuery("");
     searchRef.current?.focus();
-    const onPointerDown = (event: PointerEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+    const onPointerDown = (e: PointerEvent) => {
+      if (!rootRef.current?.contains(e.target as Node)) setOpen(false);
     };
     globalThis.addEventListener("pointerdown", onPointerDown);
     return () => globalThis.removeEventListener("pointerdown", onPointerDown);
@@ -245,10 +212,8 @@ function ModelPicker({
 
   useEffect(() => {
     if (!open) return;
-    const activeEl = document.getElementById(`${listId}-${active}`);
-    if (activeEl && typeof activeEl.scrollIntoView === "function") {
-      activeEl.scrollIntoView({ block: "nearest" });
-    }
+    const el = document.getElementById(`${listId}-${active}`);
+    if (el && typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "nearest" });
   }, [open, active, listId]);
 
   const close = () => {
@@ -256,26 +221,24 @@ function ModelPicker({
     setQuery("");
     buttonRef.current?.focus();
   };
-  const choose = (option: PickerOption) => {
-    onChoose({ provider_id: option.provider.id, model: option.model });
+  const choose = (opt: PickerOption) => {
+    onChoose({ provider_id: opt.provider.id, model: opt.model });
     close();
   };
-  const onKeyDown = (event: ReactKeyboardEvent) => {
-    if (event.key === "Escape") {
-      // The popover owns this Escape; the dock must not close with it.
-      event.preventDefault();
-      event.stopPropagation();
+  const onKeyDown = (e: ReactKeyboardEvent) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
       close();
-    } else if (event.key === "ArrowDown") {
-      event.preventDefault();
-      setActive((value) => Math.min(options.length - 1, value + 1));
-    } else if (event.key === "ArrowUp") {
-      event.preventDefault();
-      setActive((value) => Math.max(0, value - 1));
-    } else if (event.key === "Enter") {
-      event.preventDefault();
-      const option = options[active];
-      if (option) choose(option);
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setActive((v) => Math.min(options.length - 1, v + 1));
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setActive((v) => Math.max(0, v - 1));
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      if (options[active]) choose(options[active]);
     }
   };
   const label = `${current.provider.name} · ${current.model}`;
@@ -294,10 +257,10 @@ function ModelPicker({
           setActive(
             Math.max(
               0,
-              options.findIndex((option) => option.label === label),
+              options.findIndex((o) => o.label === label),
             ),
           );
-          setOpen((value) => !value);
+          setOpen((v) => !v);
         }}
       >
         <span className="dock-picker-provider">{current.provider.name}</span>
@@ -320,8 +283,8 @@ function ModelPicker({
               aria-activedescendant={options[active] ? `${listId}-${active}` : undefined}
               placeholder="Search provider or model"
               value={query}
-              onChange={(event) => {
-                setQuery(event.target.value);
+              onChange={(e) => {
+                setQuery(e.target.value);
                 setActive(0);
               }}
             />
@@ -332,21 +295,21 @@ function ModelPicker({
                 <div className="dock-picker-group" aria-hidden="true">
                   {group.provider.name}
                 </div>
-                {group.options.map((option) => {
-                  const selected = option.provider.id === current.provider.id && option.model === current.model;
+                {group.options.map((opt) => {
+                  const selected = opt.provider.id === current.provider.id && opt.model === current.model;
                   return (
                     <div
-                      key={option.label}
-                      id={`${listId}-${option.index}`}
+                      key={opt.label}
+                      id={`${listId}-${opt.index}`}
                       role="option"
                       aria-selected={selected}
-                      aria-label={option.label}
-                      className={`dock-picker-option ${option.index === active ? "dock-picker-option-active" : ""}`}
-                      onMouseDown={(event) => event.preventDefault()}
-                      onMouseEnter={() => setActive(option.index)}
-                      onClick={() => choose(option)}
+                      aria-label={opt.label}
+                      className={`dock-picker-option ${opt.index === active ? "dock-picker-option-active" : ""}`}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onMouseEnter={() => setActive(opt.index)}
+                      onClick={() => choose(opt)}
                     >
-                      <span>{option.model}</span>
+                      <span>{opt.model}</span>
                       {selected && <Check size={12} aria-hidden="true" />}
                     </div>
                   );
@@ -376,8 +339,8 @@ function DraftCard({
   onDismiss: () => void;
   onOpenWorkload?: (workloadId: string) => void;
 }) {
-  const { draft } = item;
-  const where = `${draft.org_id}/${draft.project_id}`;
+  const { draft } = item,
+    where = `${draft.org_id}/${draft.project_id}`;
   return (
     <div
       className={`dock-card dock-card-${item.status}`}
@@ -401,38 +364,22 @@ function DraftCard({
       <div className="dock-card-actions">
         {item.status === "pending" && (
           <>
-            <button className="button button-primary" type="button" onClick={onRequestSubmit}>
-              Submit
-            </button>
-            <button className="button button-secondary" type="button" onClick={onDismiss}>
-              Dismiss
-            </button>
+            {U.pb("Submit", onRequestSubmit)}
+            {U.btn("Dismiss", onDismiss)}
           </>
         )}
         {item.status === "confirming" && (
           <>
             <span className="dock-card-confirm">Run it in {where} under your identity?</span>
-            <button className="button button-primary" type="button" onClick={onConfirm}>
-              Confirm submit
-            </button>
-            <button className="button button-secondary" type="button" onClick={onCancel}>
-              Cancel
-            </button>
+            {U.pb("Confirm submit", onConfirm)}
+            {U.btn("Cancel", onCancel)}
           </>
         )}
         {item.status === "submitting" && <span role="status">Submitting…</span>}
         {item.status === "submitted" && (
           <>
             <span role="status">Submitted {item.workloadId}</span>
-            {onOpenWorkload && item.workloadId && (
-              <button
-                className="button button-secondary"
-                type="button"
-                onClick={() => onOpenWorkload(item.workloadId as string)}
-              >
-                Open
-              </button>
-            )}
+            {onOpenWorkload && item.workloadId && U.btn("Open", () => onOpenWorkload(item.workloadId!))}
           </>
         )}
         {item.status === "dismissed" && <span className="dock-card-meta">Dismissed</span>}
@@ -450,30 +397,18 @@ function RequestsPanel({
   canAdminister: boolean;
   revision: number;
 }) {
-  const [requests, setRequests] = useState<TeamRequest[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [reload, setReload] = useState(0);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    Promise.resolve()
-      .then(() => client.listTeamRequests(controller.signal))
-      .then((value) => {
-        if (!controller.signal.aborted) setRequests(value);
-      })
-      .catch((failure: unknown) => {
-        if (!controller.signal.aborted) setError(errorMessage(failure, "Could not read requests"));
-      });
-    return () => controller.abort();
-  }, [client, revision, reload]);
+  const loader = useCallback((sig: AbortSignal) => Promise.resolve(client.listTeamRequests(sig)), [client]);
+  const { data: requests, error: loadError, reload } = usePolledResource(loader, { refreshRevision: revision });
+  const [actionError, setActionError] = useState<string | null>(null);
+  const error = actionError ?? (loadError ? errorMessage(loadError, "Could not read requests") : null);
 
   const resolve = async (id: string, resolution: "approved" | "declined" | "withdrawn") => {
-    setError(null);
+    setActionError(null);
     try {
       await client.resolveTeamRequest(id, resolution);
-      setReload((value) => value + 1);
-    } catch (failure) {
-      setError(errorMessage(failure, "The request was not updated"));
+      reload();
+    } catch (err) {
+      setActionError(errorMessage(err, "The request was not updated"));
     }
   };
 
@@ -490,7 +425,7 @@ function RequestsPanel({
           ? "Capacity and approval requests to the fleet admins."
           : "Your capacity and approval requests. Ask the assistant to file one."}
       </p>
-      {requests === null && !error && <p className="dock-hint">Reading requests…</p>}
+      {requests === undefined && !error && <p className="dock-hint">Reading requests…</p>}
       {requests?.length === 0 && (
         <div className="dock-empty">
           <Inbox size={18} aria-hidden="true" />
@@ -511,29 +446,11 @@ function RequestsPanel({
             <div className="dock-card-actions">
               {canAdminister ? (
                 <>
-                  <button
-                    className="button button-primary"
-                    type="button"
-                    onClick={() => void resolve(item.id, "approved")}
-                  >
-                    Approve
-                  </button>
-                  <button
-                    className="button button-secondary"
-                    type="button"
-                    onClick={() => void resolve(item.id, "declined")}
-                  >
-                    Decline
-                  </button>
+                  {U.pb("Approve", () => void resolve(item.id, "approved"))}
+                  {U.btn("Decline", () => void resolve(item.id, "declined"))}
                 </>
               ) : (
-                <button
-                  className="button button-secondary"
-                  type="button"
-                  onClick={() => void resolve(item.id, "withdrawn")}
-                >
-                  Withdraw
-                </button>
+                U.btn("Withdraw", () => void resolve(item.id, "withdrawn"))
               )}
             </div>
           )}
@@ -542,6 +459,11 @@ function RequestsPanel({
     </div>
   );
 }
+
+const DOCK_TABS = [
+  { id: "chat", label: "Chat" },
+  { id: "requests", label: "Requests" },
+] as const;
 
 export function AssistantDock({
   client,
@@ -558,33 +480,42 @@ export function AssistantDock({
 }: AssistantDockProps) {
   const [items, setItems] = useState<ChatItem[]>([]);
   const [conversationId, setConversationId] = useState<string | null>(readActiveConversation);
-  const [view, setView] = useState<"chat" | "history">("chat");
-  const [historyRevision, setHistoryRevision] = useState(0);
-  const [restoring, setRestoring] = useState(false);
-  const [input, setInput] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [providers, setProviders] = useState<AssistantProvider[] | null>(null);
-  const [providersError, setProvidersError] = useState<string | null>(null);
   const [selection, setSelection] = useState<Selection | null>(loadSelection);
-  const [tab, setTab] = useState<"chat" | "requests">("chat");
-  const [requestsRevision, setRequestsRevision] = useState(0);
-  const abortRef = useRef<AbortController | null>(null);
-  const answerRef = useRef<string | null>(null);
-  const loadRef = useRef<AbortController | null>(null);
-  const conversationRef = useRef<string | null>(conversationId);
-  const restoredRef = useRef(false);
-  const logRef = useRef<HTMLDivElement>(null);
-  const textareaRef = useRef<HTMLTextAreaElement>(null);
-  const dockRef = useRef<HTMLElement>(null);
+  const [st, patch] = U.usePatch({
+    view: "chat" as "chat" | "history",
+    tab: "chat" as "chat" | "requests",
+    historyRevision: 0,
+    requestsRevision: 0,
+    restoring: false,
+    input: "",
+    busy: false,
+    error: null as string | null,
+  });
 
-  // Stable across renders (each streamed token re-renders the dock), so a plan
-  // card fetches its current state once per plan rather than once per token.
+  const abortRef = useRef<AbortController | null>(null),
+    answerRef = useRef<string | null>(null),
+    loadRef = useRef<AbortController | null>(null),
+    conversationRef = useRef<string | null>(conversationId),
+    restoredRef = useRef(false),
+    logRef = useRef<HTMLDivElement>(null),
+    textareaRef = useRef<HTMLTextAreaElement>(null),
+    dockRef = useRef<HTMLElement>(null),
+    pinnedToBottomRef = useRef(true),
+    resizeCleanupRef = useRef<(() => void) | null>(null);
+
+  const providersLoader = useCallback(
+    (sig: AbortSignal) => Promise.resolve(client.listAssistantProviders(sig)),
+    [client],
+  );
+  const { data: providerList, error: provLoadErr } = usePolledResource(providersLoader, {
+    enabled: open,
+    refreshRevision: providersRevision,
+  });
+  const providers = providerList?.providers ?? (provLoadErr ? [] : null);
+  const providersError = provLoadErr ? errorMessage(provLoadErr, "Could not read assistant providers") : null;
   const refreshPlan = useMemo(
     () =>
-      client.getResearchPlan
-        ? (planId: string, signal: AbortSignal) => client.getResearchPlan!(planId, signal)
-        : undefined,
+      client.getResearchPlan ? (planId: string, sig: AbortSignal) => client.getResearchPlan!(planId, sig) : undefined,
     [client],
   );
 
@@ -594,74 +525,54 @@ export function AssistantDock({
     writeActiveConversation(id);
   }, []);
 
-  // Read when the dock opens rather than on every page load: a closed dock
-  // costs the plane nothing.
-  useEffect(() => {
-    if (!open) return;
-    const controller = new AbortController();
-    setProvidersError(null);
-    Promise.resolve()
-      .then(() => client.listAssistantProviders(controller.signal))
-      .then((value) => {
-        if (!controller.signal.aborted) setProviders(value.providers);
-      })
-      .catch((failure: unknown) => {
-        if (!controller.signal.aborted) {
-          setProviders([]);
-          setProvidersError(errorMessage(failure, "Could not read assistant providers"));
-        }
-      });
-    return () => controller.abort();
-  }, [client, open, providersRevision]);
-
-  // An answer that is no longer wanted is not paid for.
-  useEffect(() => () => abortRef.current?.abort(), []);
+  useEffect(
+    () => () => {
+      abortRef.current?.abort();
+      loadRef.current?.abort();
+      resizeCleanupRef.current?.();
+    },
+    [],
+  );
 
   const openConversation = useCallback(
     async (id: string) => {
       loadRef.current?.abort();
       const controller = new AbortController();
       loadRef.current = controller;
-      setRestoring(true);
-      setError(null);
+      patch({ restoring: true, error: null });
       try {
         const conversation = await client.getAssistantConversation(id, controller.signal);
         if (controller.signal.aborted) return;
         setItems(itemsFromConversation(conversation));
         chooseConversation(conversation.id);
-      } catch (failure) {
+      } catch (err) {
         if (controller.signal.aborted) return;
-        // A chat deleted elsewhere is simply gone: start a fresh one.
-        if (statusOf(failure) === 404) {
+        if (statusOf(err) === 404) {
           setItems([]);
           chooseConversation(null);
-        } else {
-          setError(errorMessage(failure, "Could not open the chat"));
-        }
+        } else patch({ error: errorMessage(err, "Could not open the chat") });
       } finally {
         if (loadRef.current === controller) {
           loadRef.current = null;
-          setRestoring(false);
+          patch({ restoring: false });
         }
       }
     },
-    [client, chooseConversation],
+    [client, chooseConversation, patch],
   );
 
-  // Resume the remembered chat the first time the dock is shown.
   useEffect(() => {
     if (!open || restoredRef.current) return;
     restoredRef.current = true;
-    const id = conversationRef.current;
-    if (id) void openConversation(id);
+    if (conversationRef.current) void openConversation(conversationRef.current);
   }, [open, openConversation]);
 
   const available = useMemo(
-    () => (providers ?? []).filter((provider) => provider.enabled !== false && provider.models.length > 0),
+    () => (providers ?? []).filter((p) => p.enabled !== false && p.models.length > 0),
     [providers],
   );
   const current = useMemo(() => {
-    const chosen = available.find((provider) => provider.id === selection?.provider_id);
+    const chosen = available.find((p) => p.id === selection?.provider_id);
     if (chosen && selection && chosen.models.includes(selection.model))
       return { provider: chosen, model: selection.model };
     const first = chosen ?? available[0];
@@ -673,8 +584,6 @@ export function AssistantDock({
     globalThis.document?.getElementById("assistant-dock-toggle")?.focus();
   }, [onClose]);
 
-  // A dock remembered open must not steal focus from the page on load; one the
-  // user just opened takes it.
   const mountedOpenRef = useRef(open);
   useEffect(() => {
     if (!open) {
@@ -683,18 +592,13 @@ export function AssistantDock({
     }
     if (!mountedOpenRef.current) (textareaRef.current ?? dockRef.current)?.focus();
     mountedOpenRef.current = false;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
-      // A modal on top owns Escape.
-      if (globalThis.document?.querySelector('[aria-modal="true"]')) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || globalThis.document?.querySelector('[aria-modal="true"]')) return;
       close();
     };
     globalThis.addEventListener("keydown", onKeyDown);
     return () => globalThis.removeEventListener("keydown", onKeyDown);
   }, [open, close]);
-
-  const pinnedToBottomRef = useRef(true);
-  const resizeCleanupRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     const log = logRef.current;
@@ -704,98 +608,74 @@ export function AssistantDock({
     };
     log.addEventListener("scroll", onScroll, { passive: true });
     return () => log.removeEventListener("scroll", onScroll);
-  }, [view]);
+  }, [st.view]);
 
   useEffect(() => {
-    const log = logRef.current;
-    if (log && pinnedToBottomRef.current) log.scrollTop = log.scrollHeight;
-  }, [items, busy, view]);
-
-  useEffect(
-    () => () => {
-      resizeCleanupRef.current?.();
-    },
-    [],
-  );
+    if (logRef.current && pinnedToBottomRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
+  }, [items, st.busy, st.view]);
 
   useEffect(() => {
     const area = textareaRef.current;
     if (!area) return;
     area.style.height = "auto";
     area.style.height = `${Math.min(area.scrollHeight, 200)}px`;
-  }, [input]);
+  }, [st.input]);
 
   const send = async (raw: string) => {
     const text = raw.trim();
-    if (!text || busy || restoring || !current) return;
+    if (!text || st.busy || st.restoring || !current) return;
     pinnedToBottomRef.current = true;
     const answerId = nextId();
-    setItems((existing) => [
-      ...existing,
-      { kind: "user", id: nextId(), content: text },
-      streamingAnswer(answerId, current.model),
-    ]);
-    setInput("");
-    setBusy(true);
-    setError(null);
+    setItems((ex) => [...ex, { kind: "user", id: nextId(), content: text }, streamingAnswer(answerId, current.model)]);
+    patch({ input: "", busy: true, error: null });
     const controller = new AbortController();
     abortRef.current = controller;
     answerRef.current = answerId;
-    const updateAnswer = (change: (answer: AssistantAnswer) => AssistantAnswer) =>
-      setItems((existing) =>
-        existing.map((item) => (item.kind === "assistant" && item.id === answerId ? change(item) : item)),
-      );
-    const append = (added: ChatItem[]) => setItems((existing) => [...existing, ...added]);
-    let draftsSeen = 0;
-    let requestsSeen = 0;
-    let plansSeen = 0;
+    const updateAnswer = (change: (a: AssistantAnswer) => AssistantAnswer) =>
+      setItems((ex) => ex.map((i) => (i.kind === "assistant" && i.id === answerId ? change(i) : i)));
+    const append = (added: ChatItem[]) => setItems((ex) => [...ex, ...added]);
+    let draftsSeen = 0,
+      requestsSeen = 0,
+      plansSeen = 0;
     const onEvent = (event: AssistantStreamEvent) => {
       if (controller.signal.aborted) return;
-      switch (event.type) {
-        case "start":
-          if (event.conversation_id) chooseConversation(event.conversation_id);
-          updateAnswer((answer) => applyStreamEvent(answer, event));
-          return;
-        case "draft":
-          draftsSeen += 1;
-          append([{ kind: "draft", id: nextId(), draft: event.draft, status: "pending" }]);
-          return;
-        case "request":
-          requestsSeen += 1;
-          append([{ kind: "request", id: nextId(), request: event.request }]);
-          setRequestsRevision((value) => value + 1);
-          return;
-        case "plan":
-          // Its own card, never a draft: a plan reaches the plane only through approve/stop.
-          plansSeen += 1;
-          append([{ kind: "plan", id: nextId(), plan: event.plan }]);
-          return;
-        case "done": {
-          updateAnswer((answer) => applyStreamEvent(answer, event));
-          // A plane that reports drafts only in the summary still shows them once.
-          const late: ChatItem[] = [
-            ...(draftsSeen ? [] : (event.drafts ?? [])).map(
-              (draft): ChatItem => ({ kind: "draft", id: nextId(), draft, status: "pending" }),
-            ),
-            ...(requestsSeen ? [] : (event.requests ?? [])).map(
-              (request): ChatItem => ({ kind: "request", id: nextId(), request }),
-            ),
-            ...(plansSeen ? [] : (event.plans ?? [])).map((plan): ChatItem => ({ kind: "plan", id: nextId(), plan })),
-          ];
-          if (late.length) append(late);
-          if (!requestsSeen && event.requests?.length) setRequestsRevision((value) => value + 1);
-          return;
-        }
-        default:
-          updateAnswer((answer) => applyStreamEvent(answer, event));
+      if (event.type === "start") {
+        if (event.conversation_id) chooseConversation(event.conversation_id);
+        return updateAnswer((a) => applyStreamEvent(a, event));
+      }
+      if (event.type === "draft") {
+        draftsSeen += 1;
+        return append([{ kind: "draft", id: nextId(), draft: event.draft, status: "pending" }]);
+      }
+      if (event.type === "request") {
+        requestsSeen += 1;
+        append([{ kind: "request", id: nextId(), request: event.request }]);
+        return patch((p) => ({ requestsRevision: p.requestsRevision + 1 }));
+      }
+      if (event.type === "plan") {
+        plansSeen += 1;
+        return append([{ kind: "plan", id: nextId(), plan: event.plan }]);
+      }
+      updateAnswer((a) => applyStreamEvent(a, event));
+      if (event.type === "done") {
+        const late: ChatItem[] = [
+          ...(draftsSeen ? [] : (event.drafts ?? [])).map(
+            (draft): ChatItem => ({ kind: "draft", id: nextId(), draft, status: "pending" }),
+          ),
+          ...(requestsSeen ? [] : (event.requests ?? [])).map(
+            (request): ChatItem => ({ kind: "request", id: nextId(), request }),
+          ),
+          ...(plansSeen ? [] : (event.plans ?? [])).map((plan): ChatItem => ({ kind: "plan", id: nextId(), plan })),
+        ];
+        if (late.length) append(late);
+        if (!requestsSeen && event.requests?.length) patch((p) => ({ requestsRevision: p.requestsRevision + 1 }));
       }
     };
     try {
-      const conversation = conversationRef.current;
       await client.assistantChatStream(
         {
           message: text,
-          ...(conversation ? { conversation_id: conversation } : {}),
+          ...(conversationRef.current ? { conversation_id: conversationRef.current } : {}),
           provider_id: current.provider.id,
           model: current.model,
         },
@@ -803,106 +683,72 @@ export function AssistantDock({
         controller.signal,
       );
       if (!controller.signal.aborted) {
-        updateAnswer((answer) =>
-          answer.status === "streaming"
-            ? finishAnswer(answer, "error", "The answer ended before the assistant finished.")
-            : answer,
+        updateAnswer((a) =>
+          a.status === "streaming" ? finishAnswer(a, "error", "The answer ended before the assistant finished.") : a,
         );
       }
-    } catch (failure) {
+    } catch (err) {
       if (!controller.signal.aborted) {
-        updateAnswer((answer) =>
-          answer.status === "streaming"
-            ? finishAnswer(answer, "error", errorMessage(failure, "The assistant could not answer"))
-            : answer,
+        updateAnswer((a) =>
+          a.status === "streaming" ? finishAnswer(a, "error", errorMessage(err, "The assistant could not answer")) : a,
         );
       }
     } finally {
       if (abortRef.current === controller) {
         abortRef.current = null;
         answerRef.current = null;
-        setBusy(false);
+        patch({ busy: false });
       }
-      setHistoryRevision((value) => value + 1);
+      patch((p) => ({ historyRevision: p.historyRevision + 1 }));
     }
   };
 
   const stop = () => {
-    const controller = abortRef.current;
-    const answerId = answerRef.current;
+    const controller = abortRef.current,
+      answerId = answerRef.current;
     abortRef.current = null;
     answerRef.current = null;
     controller?.abort();
     if (answerId) {
-      setItems((existing) =>
-        existing.map((item) =>
-          item.kind === "assistant" && item.id === answerId && item.status === "streaming"
-            ? finishAnswer(item, "stopped")
-            : item,
+      setItems((ex) =>
+        ex.map((i) =>
+          i.kind === "assistant" && i.id === answerId && i.status === "streaming" ? finishAnswer(i, "stopped") : i,
         ),
       );
     }
-    setBusy(false);
+    patch({ busy: false });
   };
 
   const resetConversation = () => {
     stop();
     loadRef.current?.abort();
     loadRef.current = null;
-    setRestoring(false);
     setItems([]);
     chooseConversation(null);
-    setError(null);
+    patch({ restoring: false, error: null });
   };
 
-  const newChat = () => {
-    resetConversation();
-    setInput("");
-    setTab("chat");
-    setView("chat");
-    textareaRef.current?.focus();
-  };
-
-  const openFromHistory = (id: string) => {
-    stop();
-    setItems([]);
-    setView("chat");
-    void openConversation(id);
-  };
-
-  const updateDraft = (id: string, patch: Partial<Extract<ChatItem, { kind: "draft" }>>) =>
-    setItems((existing) =>
-      existing.map((item) => (item.id === id && item.kind === "draft" ? { ...item, ...patch } : item)),
-    );
+  const updateDraft = (id: string, dp: Partial<Extract<ChatItem, { kind: "draft" }>>) =>
+    setItems((ex) => ex.map((i) => (i.id === id && i.kind === "draft" ? { ...i, ...dp } : i)));
 
   const confirmDraft = async (item: Extract<ChatItem, { kind: "draft" }>) => {
     updateDraft(item.id, { status: "submitting", error: undefined });
     try {
       const created = await client.submitAssistantDraft(item.draft);
       updateDraft(item.id, { status: "submitted", workloadId: created.id });
-    } catch (failure) {
-      updateDraft(item.id, { status: "pending", error: errorMessage(failure, "The workload was not submitted") });
+    } catch (err) {
+      updateDraft(item.id, { status: "pending", error: errorMessage(err, "The workload was not submitted") });
     }
-  };
-
-  const chooseModel = (choice: Selection) => {
-    setSelection(choice);
-    saveSelection(choice);
   };
 
   const startResize = (event: ReactPointerEvent<HTMLDivElement>) => {
     event.preventDefault();
     resizeCleanupRef.current?.();
-    const startX = event.clientX;
-    const startWidth = width;
-    const maxForViewport = Math.min(
-      DOCK_MAX_WIDTH,
-      Math.max(DOCK_MIN_WIDTH, Math.floor((globalThis.innerWidth || 1440) * 0.6)),
-    );
-    const move = (moved: PointerEvent) => {
-      const next = Math.min(maxForViewport, Math.max(DOCK_MIN_WIDTH, startWidth + (startX - moved.clientX)));
-      onWidthChange(next);
-    };
+    const startX = event.clientX,
+      startWidth = width,
+      maxW = Math.min(DOCK_MAX_WIDTH, Math.max(DOCK_MIN_WIDTH, Math.floor((globalThis.innerWidth || 1440) * 0.6)));
+    const move = (e: PointerEvent) =>
+      onWidthChange(Math.min(maxW, Math.max(DOCK_MIN_WIDTH, startWidth + (startX - e.clientX))));
     const end = () => {
       globalThis.removeEventListener("pointermove", move);
       globalThis.removeEventListener("pointerup", end);
@@ -917,9 +763,9 @@ export function AssistantDock({
     globalThis.document?.body.classList.add("dock-resizing");
   };
 
-  const loading = providers === null;
-  const unconfigured = !loading && available.length === 0;
-  const showingHistory = view === "history" && tab === "chat";
+  const loading = providers === null,
+    unconfigured = !loading && available.length === 0,
+    showingHistory = st.view === "history" && st.tab === "chat";
 
   return (
     <aside
@@ -940,19 +786,16 @@ export function AssistantDock({
         aria-valuenow={width}
         tabIndex={0}
         onPointerDown={startResize}
-        onKeyDown={(event) => {
-          if (event.key === "ArrowLeft") {
-            event.preventDefault();
-            onWidthChange(width + 16);
-          } else if (event.key === "ArrowRight") {
-            event.preventDefault();
-            onWidthChange(width - 16);
-          } else if (event.key === "Home") {
-            event.preventDefault();
-            onWidthChange(DOCK_MIN_WIDTH);
-          } else if (event.key === "End") {
-            event.preventDefault();
-            onWidthChange(DOCK_MAX_WIDTH);
+        onKeyDown={(e) => {
+          const delta: Record<string, number> = {
+            ArrowLeft: width + 16,
+            ArrowRight: width - 16,
+            Home: DOCK_MIN_WIDTH,
+            End: DOCK_MAX_WIDTH,
+          };
+          if (e.key in delta) {
+            e.preventDefault();
+            onWidthChange(delta[e.key]);
           }
         }}
       />
@@ -961,69 +804,62 @@ export function AssistantDock({
           <Sparkles size={14} aria-hidden="true" />
           <span>Assistant</span>
         </span>
-        {current && <ModelPicker providers={available} current={current} onChoose={chooseModel} />}
-        <span className="dock-header-actions">
-          <button
-            className={`icon-button ${showingHistory ? "icon-button-active" : ""}`}
-            type="button"
-            aria-label="Chat history"
-            aria-pressed={showingHistory}
-            title="Chat history"
-            onClick={() => {
-              setTab("chat");
-              setView(showingHistory ? "chat" : "history");
+        {current && (
+          <ModelPicker
+            providers={available}
+            current={current}
+            onChoose={(c) => {
+              setSelection(c);
+              saveSelection(c);
             }}
-          >
-            <History size={15} aria-hidden="true" />
-          </button>
-          <button className="icon-button" type="button" aria-label="New chat" title="New chat" onClick={newChat}>
-            <MessageSquarePlus size={15} aria-hidden="true" />
-          </button>
-          <button
-            className="icon-button"
-            type="button"
-            aria-label="Close assistant"
-            title="Close (Esc)"
-            onClick={close}
-          >
-            <X size={15} aria-hidden="true" />
-          </button>
+          />
+        )}
+        <span className="dock-header-actions">
+          {U.btn(null, () => patch({ tab: "chat", view: showingHistory ? "chat" : "history" }), {
+            v: "i",
+            cls: showingHistory ? "icon-button-active" : undefined,
+            icon: History,
+            size: 15,
+            tip: "Chat history",
+            pressed: showingHistory,
+          })}
+          {U.btn(
+            null,
+            () => {
+              resetConversation();
+              patch({ input: "", tab: "chat", view: "chat" });
+              textareaRef.current?.focus();
+            },
+            { v: "i", icon: MessageSquarePlus, size: 15, tip: "New chat" },
+          )}
+          {U.btn(null, close, { v: "i", icon: X, size: 15, aria: "Close assistant", title: "Close (Esc)" })}
         </span>
       </header>
       {teamMode && (
-        <div className="tabs dock-tabs" role="tablist" aria-label="Assistant views">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "chat"}
-            className={tab === "chat" ? "tab-active" : ""}
-            onClick={() => setTab("chat")}
-          >
-            Chat
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "requests"}
-            className={tab === "requests" ? "tab-active" : ""}
-            onClick={() => setTab("requests")}
-          >
-            Requests
-          </button>
-        </div>
+        <U.TabBar
+          tabs={DOCK_TABS}
+          active={st.tab}
+          onChange={(tab) => patch({ tab })}
+          ariaLabel="Assistant views"
+          className="tabs dock-tabs"
+          tabClassName=""
+        />
       )}
 
-      {tab === "requests" && teamMode ? (
-        <RequestsPanel client={client} canAdminister={canAdminister} revision={requestsRevision} />
+      {st.tab === "requests" && teamMode ? (
+        <RequestsPanel client={client} canAdminister={canAdminister} revision={st.requestsRevision} />
       ) : showingHistory ? (
         <AssistantHistory
           client={client}
           activeId={conversationId}
-          revision={historyRevision}
-          onOpen={openFromHistory}
-          onDeleted={(id) => {
-            if (id === conversationRef.current) resetConversation();
+          revision={st.historyRevision}
+          onOpen={(id) => {
+            stop();
+            setItems([]);
+            patch({ view: "chat" });
+            void openConversation(id);
           }}
+          onDeleted={(id) => id === conversationRef.current && resetConversation()}
         />
       ) : (
         <>
@@ -1035,18 +871,14 @@ export function AssistantDock({
                 <strong>No assistant provider is configured yet.</strong>
                 {providersError && <span className="dock-hint">{providersError}</span>}
                 {canAdminister ? (
-                  onOpenSettings && (
-                    <button className="button button-primary" type="button" onClick={onOpenSettings}>
-                      Set up a provider
-                    </button>
-                  )
+                  onOpenSettings && U.pb("Set up a provider", onOpenSettings)
                 ) : (
                   <span>Ask a fleet admin to add one.</span>
                 )}
               </div>
             )}
-            {restoring && <p className="dock-hint">Opening chat…</p>}
-            {current && items.length === 0 && !restoring && (
+            {st.restoring && <p className="dock-hint">Opening chat…</p>}
+            {current && items.length === 0 && !st.restoring && (
               <div className="dock-welcome">
                 <Sparkles size={20} aria-hidden="true" />
                 <strong>Ask about this plane</strong>
@@ -1055,83 +887,75 @@ export function AssistantDock({
                   confirm.
                 </span>
                 <div className="dock-starters" role="group" aria-label="Suggestions">
-                  {STARTERS.map((starter) => (
-                    <button key={starter} className="dock-starter" type="button" onClick={() => void send(starter)}>
-                      {starter}
-                    </button>
-                  ))}
+                  {STARTERS.map((s) => U.rb(s, () => void send(s), "dock-starter", { key: s }))}
                 </div>
               </div>
             )}
             {items.map((item) => {
-              switch (item.kind) {
-                case "user":
-                  return (
-                    <div key={item.id} className="dock-message dock-message-user">
-                      <div className="dock-bubble">{item.content}</div>
-                    </div>
-                  );
-                case "assistant":
-                  return <AnswerView key={item.id} answer={item} />;
-                case "draft":
-                  return (
-                    <DraftCard
-                      key={item.id}
-                      item={item}
-                      onRequestSubmit={() => updateDraft(item.id, { status: "confirming", error: undefined })}
-                      onCancel={() => updateDraft(item.id, { status: "pending" })}
-                      onConfirm={() => void confirmDraft(item)}
-                      onDismiss={() => updateDraft(item.id, { status: "dismissed" })}
-                      onOpenWorkload={onOpenWorkload}
-                    />
-                  );
-                case "plan": {
-                  const owner = currentSubject === undefined || item.plan.subject === currentSubject;
-                  return (
-                    <ResearchPlanCard
-                      key={item.id}
-                      plan={item.plan}
-                      canApprove={owner}
-                      canStop={owner || canAdminister}
-                      approve={(planId) => client.approveResearchPlan(planId)}
-                      stop={(planId) => client.stopResearchPlan(planId)}
-                      refresh={refreshPlan}
-                      saved={item.saved}
-                      onUpdated={(updated) =>
-                        setItems((existing) =>
-                          existing.map((entry) =>
-                            entry.id === item.id && entry.kind === "plan" ? { ...entry, plan: updated } : entry,
-                          ),
-                        )
-                      }
-                    />
-                  );
-                }
-                default:
-                  return (
-                    <div key={item.id} className="dock-note" data-testid="assistant-request">
-                      <Inbox size={12} aria-hidden="true" />
-                      <span>
-                        Filed a {item.request.kind} request: {item.request.summary} ({item.request.state})
-                      </span>
-                    </div>
-                  );
+              if (item.kind === "user") {
+                return (
+                  <div key={item.id} className="dock-message dock-message-user">
+                    <div className="dock-bubble">{item.content}</div>
+                  </div>
+                );
               }
+              if (item.kind === "assistant") return <AnswerView key={item.id} answer={item} />;
+              if (item.kind === "draft") {
+                return (
+                  <DraftCard
+                    key={item.id}
+                    item={item}
+                    onRequestSubmit={() => updateDraft(item.id, { status: "confirming", error: undefined })}
+                    onCancel={() => updateDraft(item.id, { status: "pending" })}
+                    onConfirm={() => void confirmDraft(item)}
+                    onDismiss={() => updateDraft(item.id, { status: "dismissed" })}
+                    onOpenWorkload={onOpenWorkload}
+                  />
+                );
+              }
+              if (item.kind === "plan") {
+                const owner = currentSubject === undefined || item.plan.subject === currentSubject;
+                return (
+                  <ResearchPlanCard
+                    key={item.id}
+                    plan={item.plan}
+                    canApprove={owner}
+                    canStop={owner || canAdminister}
+                    approve={(planId) => client.approveResearchPlan(planId)}
+                    stop={(planId) => client.stopResearchPlan(planId)}
+                    refresh={refreshPlan}
+                    saved={item.saved}
+                    onUpdated={(updated) =>
+                      setItems((ex) =>
+                        ex.map((e) => (e.id === item.id && e.kind === "plan" ? { ...e, plan: updated } : e)),
+                      )
+                    }
+                  />
+                );
+              }
+              return (
+                <div key={item.id} className="dock-note" data-testid="assistant-request">
+                  <Inbox size={12} aria-hidden="true" />
+                  <span>
+                    Filed a {item.request.kind} request: {item.request.summary} ({item.request.state})
+                  </span>
+                </div>
+              );
             })}
           </div>
-          {error && (
+          {st.error && (
             <div className="dock-alert" role="alert">
               <AlertTriangle size={14} aria-hidden="true" />
-              <span>{error}</span>
+              <span>{st.error}</span>
             </div>
           )}
           {current && (
             <form
               className="dock-composer"
               aria-label="Ask the assistant"
-              onSubmit={(event) => {
-                event.preventDefault();
-                void send(input);
+              onSubmit={(e) => {
+                e.preventDefault();
+                void send(st.input);
               }}
             >
               <textarea
@@ -1139,36 +963,32 @@ export function AssistantDock({
                 aria-label="Message the assistant"
                 rows={1}
                 placeholder="Ask about fleets, quota, sizing…"
-                value={input}
-                onChange={(event) => setInput(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
-                    event.preventDefault();
-                    void send(input);
+                value={st.input}
+                onChange={(e) => patch({ input: e.target.value })}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    void send(st.input);
                   }
                 }}
               />
-              {busy ? (
-                <button
-                  className="dock-send dock-stop"
-                  type="button"
-                  aria-label="Stop generating"
-                  title="Stop"
-                  onClick={stop}
-                >
-                  <CircleStop size={15} aria-hidden="true" />
-                </button>
-              ) : (
-                <button
-                  className="dock-send"
-                  type="submit"
-                  aria-label="Send message"
-                  title="Send (Enter)"
-                  disabled={!input.trim()}
-                >
-                  <ArrowUp size={15} aria-hidden="true" />
-                </button>
-              )}
+              {st.busy
+                ? U.rb(null, stop, "dock-send dock-stop", {
+                    icon: CircleStop,
+                    size: 15,
+                    aria: "Stop generating",
+                    title: "Stop",
+                  })
+                : U.btn(null, undefined, {
+                    v: "r",
+                    type: "submit",
+                    cls: "dock-send",
+                    icon: ArrowUp,
+                    size: 15,
+                    aria: "Send message",
+                    title: "Send (Enter)",
+                    dis: !st.input.trim(),
+                  })}
             </form>
           )}
         </>
