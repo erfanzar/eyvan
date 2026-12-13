@@ -15,7 +15,6 @@ import tempfile
 import time
 import typing as tp
 import uuid
-from collections import OrderedDict
 from contextlib import contextmanager
 from pathlib import Path
 from threading import Event, RLock, Thread
@@ -24,80 +23,115 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from pydantic import JsonValue as PydanticJsonValue
 
 from eyvan._internal.json_types import JsonObject, JsonValue, is_json_object, model_json
+from eyvan._internal.subprocess_env import provider_cli_env
 from eyvan._internal.workspace import create_private_directory
 from eyvan.capacity import CapacityStatus
 from eyvan.capacity.drivers.base import DriverBusyError
 from eyvan.capacity.gcs_rest import GcsPreconditionFailed, GcsRestError, GcsRestObject
-from eyvan.capacity.providers._common import run_gcloud_subprocess
 
+#: Attempts at reading a body whose metadata says it exists. Small on purpose:
+#: this guards a transient link, not an outage, and every caller is on a
+#: reconcile loop that will come back.
 _READ_ATTEMPTS = 3
+
 SCHEMA_VERSION = 1
 SCHEMA_ID = "eyvan.fleet-state"
 DEFAULT_LOCAL_PATH = Path("~/.eyvan/fleet-state.json").expanduser()
+#: Bound retained cell tombstones so long-lived fleets or churn storms never
+#: grow fleet-state.json without bound. Active cells and the newest tombstones
+#: are always preserved; excess oldest tombstones are evicted FIFO.
 MAX_CELL_TOMBSTONES = 1024
 DocumentToken: tp.TypeAlias = int | None
-_T = tp.TypeVar("_T")
 
+
+#: One identity per *process*, not per store instance. The persisted lease
+#: exists to exclude other processes; two stores inside one agent are not rival
+#: writers. Separate identities would make an agent contend against its own
+#: lease, refusing capacity mutations for the full TTL.
 _PROCESS_OWNER = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex}"
-_MAX_EXCLUSIVE_LOCKS = 256
-_EXCLUSIVE_LOCKS: OrderedDict[tuple[str, str], RLock] = OrderedDict()
+
+#: One lock per process owner *and durable document*. Stores sharing both are
+#: one writer and must share a lock; an unrelated fleet-state document must not
+#: wait behind long provider I/O merely because the same agent process owns it.
+#: Stores with distinct owners represent distinct agents and contend through the
+#: durable lease instead. A per-instance lock gets same-document aliases wrong;
+#: an owner-only lock serializes every fleet in the process.
+_EXCLUSIVE_LOCKS: dict[tuple[str, str], RLock] = {}
 _EXCLUSIVE_LOCKS_GUARD = RLock()
 
 
 def _lock_for(owner: str, scope: str) -> RLock:
-    key = (owner, scope)
+    """Return the process-wide lock guarding one owner's durable fleet scope."""
+
     with _EXCLUSIVE_LOCKS_GUARD:
-        if (lock := _EXCLUSIVE_LOCKS.get(key)) is not None:
-            _EXCLUSIVE_LOCKS.move_to_end(key)
-            return lock
-        lock = _EXCLUSIVE_LOCKS[key] = RLock()
-        while len(_EXCLUSIVE_LOCKS) > _MAX_EXCLUSIVE_LOCKS:
-            evict = next(
-                (k for k, v in _EXCLUSIVE_LOCKS.items() if k != key and v.acquire(blocking=False) and not v.release()),
-                None,
-            )
-            if evict is None:
-                break
-            _EXCLUSIVE_LOCKS.pop(evict, None)
-        return lock
+        return _EXCLUSIVE_LOCKS.setdefault((owner, scope), RLock())
+
+
+def _holder_is_this_host(holder: str) -> tuple[bool, int | None]:
+    """Return whether a holder token names this host, and its PID if parseable."""
+
+    parts = holder.split(":")
+    if len(parts) != 3 or parts[0] != socket.gethostname():
+        return False, None
+    try:
+        return True, int(parts[1])
+    except ValueError:
+        return True, None
 
 
 def _holder_is_dead(holder: str) -> bool:
-    parts = holder.split(":")
-    if len(parts) != 3 or parts[0] != socket.gethostname() or not parts[1].isdigit() or int(parts[1]) <= 0:
+    """Return whether a holder is a process on this host that no longer exists.
+
+    A dead process cannot be mid-mutation, so its lease is safe to break. Without
+    this an agent restart freezes every capacity mutation until the TTL expires,
+    which is an hour of a fleet doing nothing for no reason.
+
+    Deliberately conservative: a holder on another host is never assumed dead,
+    because nothing here can observe it.
+    """
+
+    same_host, pid = _holder_is_this_host(holder)
+    if not same_host or pid is None or pid <= 0:
         return False
     try:
-        os.kill(int(parts[1]), 0)
+        os.kill(pid, 0)
     except ProcessLookupError:
         return True
+    except PermissionError:
+        return False
     except OSError:
         return False
     return False
 
 
-class ConflictError(RuntimeError): ...
+class ConflictError(RuntimeError):
+    """Another writer changed a compare-and-swap document."""
 
 
-class StaleFenceError(RuntimeError): ...
+class StaleFenceError(RuntimeError):
+    """A mutation does not own the durable generation fence."""
 
 
-class FleetCellNotRegisteredError(StaleFenceError): ...
+class FleetCellNotRegisteredError(StaleFenceError):
+    """A fenced mutation targeted a cell record that was removed."""
 
 
-class FleetLeaseBusyError(DriverBusyError): ...
+class FleetLeaseBusyError(DriverBusyError):
+    """Another cell agent owns the fleet mutation lease."""
 
 
-class FleetStateSchemaError(RuntimeError): ...
+class FleetStateSchemaError(RuntimeError):
+    """A fleet document is foreign, malformed, or from an unsupported version."""
 
 
-class FleetStateUnavailableError(RuntimeError): ...
+class FleetStateUnavailableError(RuntimeError):
+    """The fleet state store could not be reached, so its contents are unknown.
 
-
-def _parse_json(raw: str, error_message: str) -> JsonValue:
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise FleetStateSchemaError(error_message) from exc
+    Deliberately not a :class:`ConflictError`: nothing conflicted. A caller that
+    retries a conflict is right to do so immediately, while a caller that cannot
+    see the store has learned nothing and must not conclude anything about the
+    cells it describes.
+    """
 
 
 def _empty_document() -> JsonObject:
@@ -122,54 +156,60 @@ def _validate_document(value: JsonValue) -> JsonObject:
         raise FleetStateSchemaError(
             f"unsupported Eyvan fleet-state version {value.get('version')!r}; expected {SCHEMA_VERSION}"
         )
-    for fname in ("cells", "cell_tombstones", "workload_fences"):
-        entries = value.get(fname)
+    for field_name in ("cells", "cell_tombstones", "workload_fences"):
+        entries = value.get(field_name)
         if not isinstance(entries, dict):
-            raise FleetStateSchemaError(f"Eyvan fleet-state field {fname!r} must be an object")
-        if any(not isinstance(e, dict) for e in entries.values()):
-            raise FleetStateSchemaError(f"Eyvan fleet-state field {fname!r} entries must be objects")
+            raise FleetStateSchemaError(f"Eyvan fleet-state field {field_name!r} must be an object")
+        # A present but unreadable entry is unknown, never missing capacity or
+        # unclaimed ownership. Reject before any read or mutation can skip it.
+        if any(not isinstance(entry, dict) for entry in entries.values()):
+            raise FleetStateSchemaError(f"Eyvan fleet-state field {field_name!r} entries must be objects")
     if value.get("lease") is not None and not isinstance(value.get("lease"), dict):
         raise FleetStateSchemaError("Eyvan fleet-state field 'lease' must be an object or null")
     return value
 
 
 def _object_field(document: JsonObject, field_name: str) -> JsonObject:
-    if not is_json_object(val := document.get(field_name)):
+    value = document.get(field_name)
+    if not is_json_object(value):
         raise FleetStateSchemaError(f"Eyvan fleet-state field {field_name!r} must be an object")
-    return val
+    return value
 
 
 def _required_generation(value: JsonObject, *, context: str) -> int:
-    if isinstance(gen := value.get("generation"), bool) or not isinstance(gen, int):
+    generation = value.get("generation")
+    if isinstance(generation, bool) or not isinstance(generation, int):
         raise FleetStateSchemaError(f"{context} generation must be an integer")
-    return gen
+    return generation
 
 
 def _lease_expiry(lease: JsonObject) -> float:
-    if isinstance(val := lease.get("expires", 0), bool) or not isinstance(val, (int, float)):
+    value = lease.get("expires", 0)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise FleetStateSchemaError("fleet mutation lease expiry must be numeric")
-    return float(val)
+    return float(value)
 
 
 def _predecessors(fence: JsonObject) -> tuple[JsonObject, ...]:
-    val = fence.get("predecessors", [])
-    if not isinstance(val, list) or not all(is_json_object(item) for item in val):
-        raise FleetStateSchemaError("workload fence predecessors must be an array of objects")
-    return tuple(dict(item) for item in val if is_json_object(item))
-
-
-def _cell_entry_dict(cells: JsonObject, name: str) -> JsonObject | None:
-    if (val := cells.get(name)) is None:
-        return None
-    if not is_json_object(val):
-        raise FleetStateSchemaError(f"fleet cell {name!r} must be an object")
-    return val
+    value = fence.get("predecessors", [])
+    if not isinstance(value, list):
+        raise FleetStateSchemaError("workload fence predecessors must be an array")
+    if not all(is_json_object(item) for item in value):
+        raise FleetStateSchemaError("workload fence predecessors must contain only objects")
+    return tuple(dict(item) for item in value if is_json_object(item))
 
 
 class DocumentBackend(tp.Protocol):
+    """Atomic JSON document storage used by :class:`FleetStateStore`."""
+
     @property
-    def mutation_scope(self) -> str: ...
+    def mutation_scope(self) -> str:
+        """Return a stable identity for the durable document this backend mutates."""
+
+        ...
+
     def read(self) -> tuple[JsonObject, DocumentToken]: ...
+
     def update(self, mutate: tp.Callable[[JsonObject], None]) -> JsonObject: ...
 
 
@@ -182,14 +222,33 @@ class LocalBackend:
 
     @property
     def mutation_scope(self) -> str:
+        """Identify aliases of the same local fleet-state document."""
+
         return f"local:{self.path.resolve(strict=False)}"
 
     def read(self) -> tuple[JsonObject, None]:
         if not self.path.exists():
             return _empty_document(), None
-        return _validate_document(
-            _parse_json(self.path.read_text() or "{}", f"Eyvan fleet state at {self.path} is not valid JSON")
-        ), None
+        try:
+            value = json.loads(self.path.read_text() or "{}")
+        except json.JSONDecodeError as exc:
+            raise FleetStateSchemaError(f"Eyvan fleet state at {self.path} is not valid JSON") from exc
+        return _validate_document(value), None
+
+    def _write(self, document: JsonObject) -> None:
+        create_private_directory(self.path.parent)
+        with tempfile.NamedTemporaryFile(
+            "w",
+            dir=self.path.parent,
+            prefix=f".{self.path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary:
+            json.dump(document, temporary, indent=2, sort_keys=True)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+            temporary_path = Path(temporary.name)
+        os.replace(temporary_path, self.path)
 
     def update(self, mutate: tp.Callable[[JsonObject], None]) -> JsonObject:
         import fcntl
@@ -199,19 +258,20 @@ class LocalBackend:
             fcntl.flock(lock, fcntl.LOCK_EX)
             document, _ = self.read()
             mutate(document)
-            with tempfile.NamedTemporaryFile(
-                "w", dir=self.path.parent, prefix=f".{self.path.name}.", suffix=".tmp", delete=False
-            ) as tmp:
-                json.dump(document, tmp, indent=2, sort_keys=True)
-                tmp.flush()
-                os.fsync(tmp.fileno())
-                tmp_path = Path(tmp.name)
-            os.replace(tmp_path, self.path)
+            self._write(document)
             return document
 
 
 def _gcloud(args: tp.Sequence[str]) -> subprocess.CompletedProcess[str]:
-    return run_gcloud_subprocess(args, timeout_env="EYVAN_GCLOUD_STORAGE_TIMEOUT_S", default_timeout_s=30.0)
+    timeout_s = max(float(os.getenv("EYVAN_GCLOUD_STORAGE_TIMEOUT_S", "30")), 1.0)
+    return subprocess.run(
+        ["gcloud", *args],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=timeout_s,
+        env=provider_cli_env(),
+    )
 
 
 class GcsBackend:
@@ -228,17 +288,29 @@ class GcsBackend:
             raise ValueError("fleet state URI must be a gs:// object path")
         self.uri = uri
         self._runner = runner
+        # The fast path. Every mutation here is a compare-and-swap, and the
+        # subprocess form spends three interpreter startups on it -- describe,
+        # cat, conditional copy. Avoiding that overhead matters because releases
+        # serialize on this document. ``None`` builds the default reader; pass
+        # ``False`` to force the
+        # subprocess path.
+        # Only when this backend is using the real gcloud transport. A caller
+        # that injects a runner is saying "drive the object through this", and
+        # silently preferring an API path would bypass it and let tests using
+        # fake runners reach the network or mint real tokens.
         default_rest = GcsRestObject(uri) if runner is _gcloud else None
         self._rest: GcsRestObject | None = default_rest if rest is None else (rest or None)
 
     @property
     def mutation_scope(self) -> str:
+        """Identify all backend instances targeting the same GCS object."""
+
         return f"gcs:{self.uri}"
 
     @staticmethod
     def _missing(result: subprocess.CompletedProcess[str]) -> bool:
         detail = f"{result.stdout}\n{result.stderr}".lower()
-        return result.returncode != 0 and any(tok in detail for tok in ("404", "not found", "no urls matched"))
+        return result.returncode != 0 and ("404" in detail or "not found" in detail or "no urls matched" in detail)
 
     def read(self) -> tuple[JsonObject, int]:
         described = self._runner(("storage", "objects", "describe", self.uri, "--format=json"))
@@ -246,22 +318,44 @@ class GcsBackend:
             return _empty_document(), 0
         if described.returncode != 0:
             raise RuntimeError(described.stderr.strip() or f"could not describe {self.uri}")
-        meta = _parse_json(described.stdout or "{}", f"GCS metadata for {self.uri} is not valid JSON")
-        if not is_json_object(meta):
-            raise RuntimeError(f"GCS metadata for {self.uri} is not a JSON object")
-        raw_gen = meta.get("generation", 0)
         try:
-            if isinstance(raw_gen, bool) or not isinstance(raw_gen, (int, str)):
-                raise ValueError
-            generation = int(raw_gen)
+            metadata = json.loads(described.stdout or "{}")
+        except json.JSONDecodeError as exc:
+            raise FleetStateSchemaError(f"GCS metadata for {self.uri} is not valid JSON") from exc
+        if not is_json_object(metadata):
+            raise RuntimeError(f"GCS metadata for {self.uri} is not a JSON object")
+        raw_generation = metadata.get("generation", 0)
+        if isinstance(raw_generation, bool) or not isinstance(raw_generation, (int, str)):
+            raise RuntimeError(f"GCS metadata for {self.uri} has an invalid generation")
+        try:
+            generation = int(raw_generation)
         except ValueError as exc:
             raise RuntimeError(f"GCS metadata for {self.uri} has an invalid generation") from exc
+        # A read that fails on a flaky link is retried before it is believed.
+        # `describe` has just proven the object exists, so a failed body read
+        # may be transient rather than evidence that the object is absent.
+        #
+        # Refusing to treat that as an empty fleet (below) is necessary but not
+        # sufficient -- without a retry, one blip still takes out every route
+        # that reads fleet state, including the log fetch an operator needs to
+        # diagnose the blip.
+        # Read once, then retry between checks rather than checking inside the
+        # loop: identical attempt count and backoff, and ``body`` is provably
+        # bound afterwards, which the loop-first shape left to the reader.
         body = self._runner(("storage", "cat", self.uri))
         for attempt in range(_READ_ATTEMPTS - 1):
             if not self._missing(body) and body.returncode == 0 and body.stdout.strip():
                 break
             time.sleep(min(0.2 * (2**attempt), 2.0))
             body = self._runner(("storage", "cat", self.uri))
+        # `describe` has already proven the object exists at `generation`, so from
+        # here an unreadable or blank body is a *failed read*, never an empty
+        # fleet. Returning `_empty_document()` here says "this fleet has no
+        # cells", and every caller believes it: `state.get(cell_id)` returns None,
+        # `_ensure_owned` concludes the cell no longer belongs to its generation,
+        # the controller records a fence conflict, and the autoscaler drains live
+        # capacity. One flaky `gcloud storage cat` destroys the whole fleet's
+        # worth of cells and the next one destroys their replacements.
         if self._missing(body) or body.returncode != 0:
             raise FleetStateUnavailableError(
                 body.stderr.strip() or f"could not read {self.uri} at generation {generation}"
@@ -271,35 +365,60 @@ class GcsBackend:
                 f"{self.uri} exists at generation {generation} but read back empty; "
                 "refusing to treat it as an empty fleet"
             )
-        return _validate_document(
-            _parse_json(body.stdout, f"Eyvan fleet state at {self.uri} is not valid JSON")
-        ), generation
+        try:
+            value = json.loads(body.stdout)
+        except json.JSONDecodeError as exc:
+            raise FleetStateSchemaError(f"Eyvan fleet state at {self.uri} is not valid JSON") from exc
+        return _validate_document(value), generation
 
     def _write(self, document: JsonObject, generation: int) -> None:
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tmp:
-            json.dump(document, tmp, indent=2, sort_keys=True)
-            tmp_path = tmp.name
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as temporary:
+            json.dump(document, temporary, indent=2, sort_keys=True)
+            temporary_path = temporary.name
         try:
-            result = self._runner(("storage", "cp", tmp_path, self.uri, f"--if-generation-match={generation}"))
+            result = self._runner(("storage", "cp", temporary_path, self.uri, f"--if-generation-match={generation}"))
         except subprocess.TimeoutExpired:
-            try:
-                if self.read()[0] == document:
-                    return
-            except (subprocess.TimeoutExpired, RuntimeError):
-                pass
+            # A conditional write that times out client-side is *indeterminate*:
+            # the object may well have been replaced already. Reporting it as a
+            # failure is what makes a control plane and its agent disagree about a
+            # generation -- the agent says "my mutation failed", the object says
+            # otherwise, and the next fenced command is rejected as stale, which
+            # the control plane reads as a lost cell and destroys real capacity.
+            #
+            # So ask the object what happened rather than guessing. Only if the
+            # write demonstrably did not land is this an error, and then it is a
+            # typed unavailability, not a ConflictError -- nothing conflicted.
+            if self._landed(document):
+                return
             raise FleetStateUnavailableError(f"conditional write to {self.uri} timed out and did not land") from None
         finally:
             try:
-                os.unlink(tmp_path)
+                os.unlink(temporary_path)
             except OSError:
                 pass
         if result.returncode == 0:
             return
-        if any(tok in f"{result.stdout}\n{result.stderr}".lower() for tok in ("412", "precondition", "condition")):
+        detail = f"{result.stdout}\n{result.stderr}".lower()
+        if "412" in detail or "precondition" in detail or "condition" in detail:
             raise ConflictError(f"fleet state {self.uri} changed concurrently")
         raise RuntimeError(result.stderr.strip() or f"could not write {self.uri}")
 
-    def update(self, mutate: tp.Callable[[JsonObject], None], *, retries: int = 5) -> JsonObject:
+    def _landed(self, document: JsonObject) -> bool:
+        """Return whether a timed-out conditional write actually replaced the object."""
+
+        try:
+            stored, _generation = self.read()
+        except (subprocess.TimeoutExpired, RuntimeError):
+            # Still cannot see the object; refuse to claim either outcome.
+            return False
+        return stored == document
+
+    def update(
+        self,
+        mutate: tp.Callable[[JsonObject], None],
+        *,
+        retries: int = 5,
+    ) -> JsonObject:
         last_error: ConflictError | None = None
         for attempt in range(retries):
             document, generation = self._read_fast()
@@ -313,15 +432,38 @@ class GcsBackend:
         raise last_error or ConflictError("fleet state update failed")
 
     def _read_fast(self) -> tuple[JsonObject, int]:
+        """Read over the API, falling back to the subprocess path.
+
+        Both forms return the same document and the same generation, so nothing
+        downstream can tell which answered. The fallback exists because a raw
+        HTTPS call can be blocked where gcloud is configured to work, and
+        because the token may not be mintable at all.
+        """
+
         if self._rest is not None:
             try:
-                body, gen = self._rest.read()
-                return (_empty_document(), 0) if body is None else (_validate_document(body), gen)
+                body, generation = self._rest.read()
             except GcsRestError:
+                # Not disabled. One failure is a token that aged out or a blip;
+                # turning the fast path off for the life of the process would
+                # pin every later mutation onto the subprocess, which may itself
+                # be unavailable. Fall back for this call only.
                 pass
+            else:
+                if body is None:
+                    return _empty_document(), 0
+                return _validate_document(body), generation
         return self.read()
 
     def _write_fast(self, document: JsonObject, generation: int) -> None:
+        """Conditionally write over the API, falling back to the subprocess path.
+
+        A refused precondition is a ``ConflictError`` exactly as the subprocess
+        path reports it: the caller re-reads and reapplies, which is the
+        compare-and-swap. Anything else drops to the fallback rather than
+        failing the mutation, because an unavailable API is not a conflict.
+        """
+
         if self._rest is not None:
             try:
                 self._rest.write(document, generation)
@@ -329,6 +471,7 @@ class GcsBackend:
             except GcsPreconditionFailed as exc:
                 raise ConflictError(str(exc)) from exc
             except GcsRestError:
+                # Per call, not for the life of the process. See ``_read_fast``.
                 pass
         self._write(document, generation)
 
@@ -337,6 +480,7 @@ class FleetCellRecord(BaseModel):
     """Provider identity and fenced desired state for one cell."""
 
     model_config = ConfigDict(extra="forbid")
+
     name: str
     project: str | None = None
     zone: str | None = None
@@ -359,11 +503,13 @@ class FleetCellRecord(BaseModel):
 
     @classmethod
     def from_dict(cls, value: tp.Mapping[str, JsonValue]) -> FleetCellRecord:
-        known = cls.model_fields
-        data = {k: v for k, v in value.items() if k in known}
-        if not is_json_object(meta := data.get("metadata", {})):
+        known = set(cls.model_fields)
+        data = {key: item for key, item in value.items() if key in known}
+        unknown = {key: item for key, item in value.items() if key not in known}
+        metadata = data.get("metadata", {})
+        if not is_json_object(metadata):
             raise FleetStateSchemaError("fleet cell metadata must be a JSON object")
-        data["metadata"] = {**meta, **{k: v for k, v in value.items() if k not in known}}
+        data["metadata"] = {**metadata, **unknown}
         try:
             return cls.model_validate(data)
         except ValidationError as exc:
@@ -375,6 +521,7 @@ class FleetCellRecord(BaseModel):
 
 class _GangMutation(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
+
     idempotency_key: str = Field(min_length=1)
     generation: int = Field(ge=0, strict=True)
     fencing_token: str = Field(min_length=1)
@@ -382,6 +529,7 @@ class _GangMutation(BaseModel):
 
 class _GangMember(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
+
     cell_id: str = Field(min_length=1)
     agent_endpoint: str = Field(min_length=1)
     mutation: _GangMutation
@@ -390,6 +538,15 @@ class _GangMember(BaseModel):
 class FleetStateStore:
     """Typed, fenced operations over a shared Eyvan fleet document."""
 
+    #: How long a mutation lease outlives its holder's last renewal. The
+    #: renewal thread inside ``exclusive`` refreshes every ttl/3 while a
+    #: mutation runs, so a live holder never loses its lease however long the
+    #: provider takes -- which is what makes a *short* default safe. The point
+    #: of the bound is the holder that cannot renew: a crashed or fully wedged
+    #: agent, on any host, freezes fleet mutations only until the TTL expires
+    #: instead of for an hour. Same-host dead PIDs were already breakable
+    #: (``_holder_is_dead``); this closes the cross-host gap, where nothing can
+    #: observe the process at all.
     DEFAULT_LEASE_TTL_S: tp.ClassVar[float] = 300
 
     def __init__(self, backend: DocumentBackend, *, lease_ttl_s: float = DEFAULT_LEASE_TTL_S, owner: str | None = None):
@@ -397,6 +554,10 @@ class FleetStateStore:
             raise ValueError("fleet mutation lease TTL must be positive")
         self.backend = backend
         self.lease_ttl_s = lease_ttl_s
+        #: Defaults to the process identity because several stores are built over
+        #: one document inside a single agent -- the GCP driver alone builds two.
+        #: An explicit owner is how a *different* agent is represented, including
+        #: when a test needs to simulate one.
         self._owner = owner or _PROCESS_OWNER
         self._exclusive_lock = _lock_for(self._owner, backend.mutation_scope)
 
@@ -405,9 +566,8 @@ class FleetStateStore:
         if uri and "://" in uri:
             if uri.startswith("gs://"):
                 return cls(GcsBackend(uri), lease_ttl_s=lease_ttl_s, owner=owner)
-            raise ValueError(
-                f"unsupported fleet-state URI scheme {uri.split('://', 1)[0]!r}; use a gs:// URI or a filesystem path"
-            )
+            scheme = uri.split("://", 1)[0]
+            raise ValueError(f"unsupported fleet-state URI scheme {scheme!r}; use a gs:// URI or a filesystem path")
         return cls(LocalBackend(uri or DEFAULT_LOCAL_PATH), lease_ttl_s=lease_ttl_s, owner=owner)
 
     def _holder(self) -> str:
@@ -415,100 +575,118 @@ class FleetStateStore:
 
     @property
     def owner(self) -> str:
+        """This store's writer identity: ``host:pid:nonce`` unless a test names one."""
+
         return self._owner
 
-    def _run_update(self, fn: tp.Callable[[JsonObject], _T]) -> _T:
-        box: list[_T] = []
-
-        def apply(document: JsonObject) -> None:
-            box.clear()
-            box.append(fn(document))
-
-        self.backend.update(apply)
-        return box[0]
-
     def load(self) -> dict[str, FleetCellRecord]:
-        doc, _ = self.backend.read()
-        return {n: FleetCellRecord.from_dict(v) for n, v in _object_field(doc, "cells").items() if is_json_object(v)}
+        document, _ = self.backend.read()
+        return {
+            name: FleetCellRecord.from_dict(value)
+            for name, value in _object_field(document, "cells").items()
+            if is_json_object(value)
+        }
 
     def get(self, name: str) -> FleetCellRecord | None:
-        val = _object_field(self.backend.read()[0], "cells").get(name)
-        return FleetCellRecord.from_dict(val) if is_json_object(val) else None
-
-    def _read_entry(self, section: str, key: str) -> JsonObject | None:
-        val = _object_field(self.backend.read()[0], section).get(key)
-        return dict(val) if is_json_object(val) else None
+        return self.load().get(name)
 
     def cell_tombstone(self, name: str) -> JsonObject | None:
-        return self._read_entry("cell_tombstones", name)
+        document, _ = self.backend.read()
+        value = _object_field(document, "cell_tombstones").get(name)
+        return dict(value) if is_json_object(value) else None
 
     def workload_fence(self, workload_id: str) -> JsonObject | None:
-        return self._read_entry("workload_fences", workload_id)
+        document, _ = self.backend.read()
+        value = _object_field(document, "workload_fences").get(workload_id)
+        return dict(value) if is_json_object(value) else None
 
     @staticmethod
-    def _record_tombstone(document: JsonObject, name: str, payload: JsonObject) -> None:
-        tombstones = _object_field(document, "cell_tombstones")
-        tombstones.pop(name, None)
-        tombstones[name] = payload
-        if (excess := len(tombstones) - MAX_CELL_TOMBSTONES) > 0:
-            active = _object_field(document, "cells")
-            for k in [k for k in tombstones if k != name and k not in active][:excess]:
-                tombstones.pop(k, None)
-
-    @staticmethod
-    def _validate_fence(name: str, generation: int, fencing_token: str, current: JsonValue, *, action: str) -> None:
-        if not is_json_object(current):
+    def _reject_tombstone(document: JsonObject, name: str, generation: int | None) -> None:
+        if generation is None:
             return
-        cur_gen = _required_generation(current, context=f"{action} cell {name!r}")
-        if generation < cur_gen:
-            raise StaleFenceError(f"generation {generation} is older than {action} cell {name!r} generation {cur_gen}")
-        if generation == cur_gen and current.get("fencing_token") != fencing_token:
-            raise StaleFenceError(f"fencing token does not own {action} cell {name!r} generation {cur_gen}")
-
-    def _mutate_cell(
-        self, name: str, mutate: tp.Callable[[FleetCellRecord], None], *, generation: int | None, allow_create: bool
-    ) -> FleetCellRecord:
-        def update(document: JsonObject) -> FleetCellRecord:
-            if generation is not None and is_json_object(tomb := _object_field(document, "cell_tombstones").get(name)):
-                fenced_gen = _required_generation(tomb, context=f"cell tombstone {name!r}")
-                if generation <= fenced_gen:
-                    raise StaleFenceError(
-                        f"generation {generation} is not newer than fenced cell {name!r} generation {fenced_gen}"
-                    )
-            cells = _object_field(document, "cells")
-            if (val := _cell_entry_dict(cells, name)) is None:
-                if not allow_create:
-                    raise FleetCellNotRegisteredError(f"cell {name!r} is not registered")
-                record = FleetCellRecord(name=name)
-            else:
-                record = FleetCellRecord.from_dict(val)
-            mutate(record)
-            cells[name] = record.to_dict()
-            return record
-
-        return self._run_update(update)
+        tombstone = _object_field(document, "cell_tombstones").get(name)
+        if not is_json_object(tombstone):
+            return
+        fenced_generation = _required_generation(tombstone, context=f"cell tombstone {name!r}")
+        if generation <= fenced_generation:
+            raise StaleFenceError(
+                f"generation {generation} is not newer than fenced cell {name!r} generation {fenced_generation}"
+            )
 
     def mutate_record(
-        self, name: str, mutate: tp.Callable[[FleetCellRecord], None], *, generation: int | None = None
+        self,
+        name: str,
+        mutate: tp.Callable[[FleetCellRecord], None],
+        *,
+        generation: int | None = None,
     ) -> FleetCellRecord:
-        return self._mutate_cell(name, mutate, generation=generation, allow_create=False)
+        result: dict[str, FleetCellRecord] = {}
+
+        def update(document: JsonObject) -> None:
+            self._reject_tombstone(document, name, generation)
+            cells = _object_field(document, "cells")
+            if name not in cells:
+                raise FleetCellNotRegisteredError(f"cell {name!r} is not registered")
+            value = cells[name]
+            if not is_json_object(value):
+                raise FleetStateSchemaError(f"fleet cell {name!r} must be an object")
+            record = FleetCellRecord.from_dict(value)
+            mutate(record)
+            cells[name] = record.to_dict()
+            result["record"] = record
+
+        self.backend.update(update)
+        return result["record"]
 
     def mutate_or_create_record(
-        self, name: str, mutate: tp.Callable[[FleetCellRecord], None], *, generation: int | None = None
+        self,
+        name: str,
+        mutate: tp.Callable[[FleetCellRecord], None],
+        *,
+        generation: int | None = None,
     ) -> FleetCellRecord:
-        return self._mutate_cell(name, mutate, generation=generation, allow_create=True)
+        result: dict[str, FleetCellRecord] = {}
+
+        def update(document: JsonObject) -> None:
+            self._reject_tombstone(document, name, generation)
+            cells = _object_field(document, "cells")
+            value = cells.get(name)
+            if value is not None and not is_json_object(value):
+                raise FleetStateSchemaError(f"fleet cell {name!r} must be an object")
+            record = FleetCellRecord.from_dict(value) if value is not None else FleetCellRecord(name=name)
+            mutate(record)
+            cells[name] = record.to_dict()
+            result["record"] = record
+
+        self.backend.update(update)
+        return result["record"]
 
     def drain_record(
-        self, name: str, generation: int, fencing_token: str, mutate: tp.Callable[[FleetCellRecord], None]
+        self,
+        name: str,
+        generation: int,
+        fencing_token: str,
+        mutate: tp.Callable[[FleetCellRecord], None],
     ) -> FleetCellRecord | None:
-        def update(document: JsonObject) -> FleetCellRecord | None:
-            self._validate_fence(
-                name, generation, fencing_token, _object_field(document, "cell_tombstones").get(name), action="fenced"
-            )
+        result: dict[str, FleetCellRecord | None] = {}
+
+        def update(document: JsonObject) -> None:
+            tombstones = _object_field(document, "cell_tombstones")
+            current = tombstones.get(name)
+            self._validate_fence(name, generation, fencing_token, current, action="fenced")
             cells = _object_field(document, "cells")
-            val = _cell_entry_dict(cells, name)
-            record = FleetCellRecord.from_dict(val) if val is not None else None
+            value = cells.get(name)
+            if value is not None and not is_json_object(value):
+                raise FleetStateSchemaError(f"fleet cell {name!r} must be an object")
+            record = FleetCellRecord.from_dict(value) if value is not None else None
             if record is not None:
+                # The tombstone check above is not enough on its own: a cell that
+                # has never been drained or released has no tombstone, and
+                # ``_validate_fence`` returns immediately when there is none. A
+                # superseded controller could therefore drain a live cell a newer
+                # incarnation owns -- taking healthy capacity out of service with
+                # every other mutation on that cell correctly refused. Draining is
+                # a mutation like any other, so it is fenced like one.
                 self._validate_fence(
                     name,
                     generation,
@@ -518,14 +696,17 @@ class FleetStateStore:
                 )
                 mutate(record)
                 cells[name] = record.to_dict()
-            self._record_tombstone(
-                document,
-                name,
-                {"generation": generation, "fencing_token": fencing_token, "state": CapacityStatus.DRAINING},
-            )
-            return record
+            tombstones.pop(name, None)
+            tombstones[name] = {
+                "generation": generation,
+                "fencing_token": fencing_token,
+                "state": CapacityStatus.DRAINING,
+            }
+            self._prune_tombstones(document, protected=name)
+            result["record"] = record
 
-        return self._run_update(update)
+        self.backend.update(update)
+        return result.get("record")
 
     def tombstone_record(
         self,
@@ -536,166 +717,224 @@ class FleetStateStore:
         *,
         metadata: tp.Mapping[str, JsonValue] | None = None,
     ) -> bool:
-        def update(document: JsonObject) -> bool:
-            self._validate_fence(
-                name, generation, fencing_token, _object_field(document, "cell_tombstones").get(name), action="released"
-            )
+        result: dict[str, bool] = {}
+
+        def update(document: JsonObject) -> None:
+            tombstones = _object_field(document, "cell_tombstones")
+            self._validate_fence(name, generation, fencing_token, tombstones.get(name), action="released")
             cells = _object_field(document, "cells")
-            if is_json_object(val := cells.get(name)) and not predicate(FleetCellRecord.from_dict(val)):
-                return False
+            value = cells.get(name)
+            if is_json_object(value) and not predicate(FleetCellRecord.from_dict(value)):
+                result["removed"] = False
+                return
+            cells.pop(name, None)
             extra = dict(metadata or {})
             if {"generation", "fencing_token"} & extra.keys():
                 raise ValueError("cell tombstone metadata cannot replace its generation fence")
-            cells.pop(name, None)
-            self._record_tombstone(document, name, {"generation": generation, "fencing_token": fencing_token, **extra})
-            return True
+            tombstones.pop(name, None)
+            tombstones[name] = {"generation": generation, "fencing_token": fencing_token, **extra}
+            self._prune_tombstones(document, protected=name)
+            result["removed"] = True
 
-        return self._run_update(update)
+        self.backend.update(update)
+        return bool(result.get("removed"))
 
-    def fence_missing_record(self, name: str, generation: int, fencing_token: str) -> bool:
-        def update(document: JsonObject) -> bool:
-            tomb = _object_field(document, "cell_tombstones").get(name)
-            self._validate_fence(name, generation, fencing_token, tomb, action="fenced")
-            if (
-                is_json_object(tomb)
-                and _required_generation(tomb, context=f"fenced cell {name!r}") == generation
-                and tomb.get("fencing_token") == fencing_token
-            ) or _cell_entry_dict(_object_field(document, "cells"), name) is not None:
-                return False
-            self._record_tombstone(document, name, {"generation": generation, "fencing_token": fencing_token})
-            return True
+    def fence_missing_record(
+        self,
+        name: str,
+        generation: int,
+        fencing_token: str,
+    ) -> bool:
+        """Fence a known-missing cell without changing a replacement record.
 
-        return self._run_update(update)
+        This is used after an external operation observes that its original
+        cell vanished between durable state transitions. It prevents replay of
+        that generation while leaving a concurrently-created replacement
+        untouched. Returns ``True`` only when this call installed the fence.
+        """
+
+        result: dict[str, bool] = {}
+
+        def update(document: JsonObject) -> None:
+            tombstones = _object_field(document, "cell_tombstones")
+            tombstone = tombstones.get(name)
+            self._validate_fence(name, generation, fencing_token, tombstone, action="fenced")
+            if is_json_object(tombstone):
+                tombstone_generation = _required_generation(tombstone, context=f"fenced cell {name!r}")
+                if tombstone_generation == generation and tombstone.get("fencing_token") == fencing_token:
+                    result["fenced"] = False
+                    return
+            cells = _object_field(document, "cells")
+            value = cells.get(name)
+            if value is not None:
+                if not is_json_object(value):
+                    raise FleetStateSchemaError(f"fleet cell {name!r} must be an object")
+                result["fenced"] = False
+                return
+            tombstones.pop(name, None)
+            tombstones[name] = {"generation": generation, "fencing_token": fencing_token}
+            self._prune_tombstones(document, protected=name)
+            result["fenced"] = True
+
+        self.backend.update(update)
+        return bool(result.get("fenced"))
 
     @staticmethod
-    def _prior_predecessors(current: JsonObject, workload_id: str, *, for_gang: bool) -> list[JsonObject]:
-        preds = (
-            [dict(i) for i in raw if is_json_object(i)] if isinstance(raw := current.get("predecessors"), list) else []
-        )
-        if for_gang and current.get("kind") == "gang":
-            if isinstance(prior_m := current.get("members"), list):
-                p_rid, p_coord = current.get("remote_id"), current.get("coordinator_cell_id")
-                if not isinstance(p_rid, str) or not isinstance(p_coord, str):
-                    raise FleetStateSchemaError("gang workload predecessor identity is malformed")
-                preds.append(
-                    {
-                        "kind": "gang",
-                        "remote_id": p_rid,
-                        "coordinator_cell_id": p_coord,
-                        "members": [dict(m) for m in prior_m if is_json_object(m)],
-                    }
-                )
-        elif current.get("remote_id") and current.get("cell_id"):
-            p_tok, p_rid, p_cid = current.get("fencing_token"), current.get("remote_id"), current.get("cell_id")
-            if not all(isinstance(i, str) for i in (p_tok, p_rid, p_cid)):
-                raise FleetStateSchemaError(
-                    "single workload predecessor identity is malformed"
-                    if for_gang
-                    else f"workload {workload_id!r} predecessor identity is malformed"
-                )
-            preds.append(
-                {
-                    **({"kind": "single"} if for_gang else {}),
-                    "generation": _required_generation(current, context=f"workload {workload_id!r}"),
-                    "fencing_token": p_tok,
-                    "remote_id": p_rid,
-                    "cell_id": p_cid,
-                }
-            )
-        return preds
+    def _prune_tombstones(document: JsonObject, *, protected: str) -> None:
+        """Evict oldest unreferenced tombstones once count exceeds ``MAX_CELL_TOMBSTONES``."""
 
-    def _claim_fence(self, workload_id: str, generation: int, payload: JsonObject, *, for_gang: bool) -> JsonObject:
-        def update(document: JsonObject) -> JsonObject:
+        tombstones = _object_field(document, "cell_tombstones")
+        excess = len(tombstones) - MAX_CELL_TOMBSTONES
+        if excess <= 0:
+            return
+        active_cells = _object_field(document, "cells")
+        victims: list[str] = []
+        for candidate in tombstones:
+            if candidate == protected or candidate in active_cells:
+                continue
+            victims.append(candidate)
+            if len(victims) >= excess:
+                break
+        for candidate in victims:
+            tombstones.pop(candidate, None)
+
+    @staticmethod
+    def _validate_fence(
+        name: str,
+        generation: int,
+        fencing_token: str,
+        current: JsonValue,
+        *,
+        action: str,
+    ) -> None:
+        if not is_json_object(current):
+            return
+        current_generation = _required_generation(current, context=f"{action} cell {name!r}")
+        if generation < current_generation:
+            raise StaleFenceError(
+                f"generation {generation} is older than {action} cell {name!r} generation {current_generation}"
+            )
+        if generation == current_generation and current.get("fencing_token") != fencing_token:
+            raise StaleFenceError(f"fencing token does not own {action} cell {name!r} generation {current_generation}")
+
+    def claim_workload_fence(
+        self,
+        workload_id: str,
+        generation: int,
+        fencing_token: str,
+        *,
+        remote_id: str,
+        cell_id: str,
+    ) -> JsonObject:
+        """Claim a single execution without discarding unresolved gang ownership.
+
+        Single submission cannot retire gang ranks. Refuse both a current gang
+        and an inherited gang predecessor, even for a newer generation, before
+        changing the fence. Recovery must use the gang submission path, which
+        preserves every member and positively verifies retirement quiescence.
+        """
+
+        claimed: dict[str, JsonObject] = {}
+
+        def update(document: JsonObject) -> None:
             fences = _object_field(document, "workload_fences")
             current = fences.get(workload_id)
             if is_json_object(current):
-                cur_gen = _required_generation(current, context=f"workload {workload_id!r}")
-                if generation < cur_gen:
+                current_generation = _required_generation(current, context=f"workload {workload_id!r}")
+                if generation < current_generation:
                     raise StaleFenceError(
-                        f"generation {generation} is older than workload {workload_id!r} generation {cur_gen}"
+                        f"generation {generation} is older than workload {workload_id!r} generation {current_generation}"
                     )
-                if not for_gang and (
-                    current.get("kind") == "gang" or any(p.get("kind") == "gang" for p in _predecessors(current))
+                if current.get("kind") == "gang" or any(
+                    predecessor.get("kind") == "gang" for predecessor in _predecessors(current)
                 ):
                     raise StaleFenceError(
                         f"single-cell submission does not own gang workload {workload_id!r} "
-                        f"generation {cur_gen}; use gang submission to retire its ranks"
+                        f"generation {current_generation}; use gang submission to retire its ranks"
                     )
-                if generation == cur_gen:
-                    if for_gang:
-                        if any(
-                            current.get(k) != payload[k] for k in ("kind", "remote_id", "coordinator_cell_id", "members")
-                        ):
+                if generation == current_generation:
+                    if current.get("fencing_token") != fencing_token:
+                        raise StaleFenceError(
+                            f"fencing token does not own workload {workload_id!r} generation {current_generation}"
+                        )
+                    for field_name, requested in (("remote_id", remote_id), ("cell_id", cell_id)):
+                        persisted = current.get(field_name)
+                        if persisted is not None and persisted != requested:
                             raise StaleFenceError(
-                                f"native gang does not own workload {workload_id!r} generation {cur_gen}"
+                                f"{field_name} does not own workload {workload_id!r} generation {current_generation}"
                             )
-                    else:
-                        if current.get("fencing_token") != payload["fencing_token"]:
-                            raise StaleFenceError(
-                                f"fencing token does not own workload {workload_id!r} generation {cur_gen}"
-                            )
-                        for fname in ("remote_id", "cell_id"):
-                            if (persisted := current.get(fname)) is not None and persisted != payload[fname]:
-                                raise StaleFenceError(
-                                    f"{fname} does not own workload {workload_id!r} generation {cur_gen}"
-                                )
-                    return dict(current)
-            preds = self._prior_predecessors(current, workload_id, for_gang=for_gang) if is_json_object(current) else []
-            unique = (
-                {
-                    (
-                        str(i.get("kind", "single")),
-                        str(i.get("remote_id", "")),
-                        repr(i.get("members", i.get("cell_id"))),
-                    ): i
-                    for i in preds
-                    if i.get("remote_id")
-                }
-                if for_gang
-                else {
-                    (i["cell_id"], i["remote_id"]): i
-                    for i in preds
-                    if isinstance(i.get("cell_id"), str) and isinstance(i.get("remote_id"), str)
-                }
-            )
-            fence: JsonObject = {**payload, **({"predecessors": list(unique.values())} if unique else {})}
+                    claimed["fence"] = dict(current)
+                    return
+
+            predecessors: list[JsonObject] = []
+            if is_json_object(current):
+                raw_predecessors = current.get("predecessors")
+                if isinstance(raw_predecessors, list):
+                    predecessors.extend(dict(item) for item in raw_predecessors if is_json_object(item))
+                if current.get("remote_id") and current.get("cell_id"):
+                    prior_generation = _required_generation(current, context=f"workload {workload_id!r}")
+                    prior_token = current.get("fencing_token")
+                    prior_remote_id = current.get("remote_id")
+                    prior_cell_id = current.get("cell_id")
+                    if not all(isinstance(item, str) for item in (prior_token, prior_remote_id, prior_cell_id)):
+                        raise FleetStateSchemaError(f"workload {workload_id!r} predecessor identity is malformed")
+                    predecessors.append(
+                        {
+                            "generation": prior_generation,
+                            "fencing_token": prior_token,
+                            "remote_id": prior_remote_id,
+                            "cell_id": prior_cell_id,
+                        }
+                    )
+            unique = {
+                (item["cell_id"], item["remote_id"]): item
+                for item in predecessors
+                if isinstance(item.get("cell_id"), str) and isinstance(item.get("remote_id"), str)
+            }
+            fence: JsonObject = {
+                "generation": generation,
+                "fencing_token": fencing_token,
+                "remote_id": remote_id,
+                "cell_id": cell_id,
+                **({"predecessors": list(unique.values())} if unique else {}),
+            }
             fences[workload_id] = fence
-            return dict(fence)
+            claimed["fence"] = fence
 
-        return self._run_update(update)
-
-    def claim_workload_fence(
-        self, workload_id: str, generation: int, fencing_token: str, *, remote_id: str, cell_id: str
-    ) -> JsonObject:
-        payload: JsonObject = {
-            "generation": generation,
-            "fencing_token": fencing_token,
-            "remote_id": remote_id,
-            "cell_id": cell_id,
-        }
-        return self._claim_fence(workload_id, generation, payload, for_gang=False)
+        self.backend.update(update)
+        return dict(claimed["fence"])
 
     @staticmethod
     def _canonical_gang_members(members: tp.Sequence[tp.Mapping[str, JsonValue]]) -> tuple[_GangMember, ...]:
-        try:
-            norm = [_GangMember.model_validate(m) for m in members]
-        except ValidationError as exc:
-            raise ValueError("gang workload member is malformed") from exc
+        """Validate and normalize every independently fenced gang member."""
+
+        normalized: list[_GangMember] = []
+        for member in members:
+            try:
+                normalized.append(_GangMember.model_validate(member))
+            except ValidationError as exc:
+                raise ValueError("gang workload member is malformed") from exc
         if any(
-            v != v.strip()
-            for m in norm
-            for v in (m.cell_id, m.agent_endpoint, m.mutation.idempotency_key, m.mutation.fencing_token)
+            value != value.strip()
+            for member in normalized
+            for value in (
+                member.cell_id,
+                member.agent_endpoint,
+                member.mutation.idempotency_key,
+                member.mutation.fencing_token,
+            )
         ):
             raise ValueError("gang workload member strings must be trimmed")
-        for ok, msg in (
-            (len(norm) >= 2, "gang workload submission requires at least two members"),
-            (len({m.cell_id for m in norm}) == len(norm), "gang workload member cell IDs must be unique"),
-            (len({m.agent_endpoint for m in norm}) == 1, "gang workload members must use one agent endpoint"),
-            (len({m.mutation.generation for m in norm}) == 1, "gang workload member generations must match"),
-        ):
-            if not ok:
-                raise ValueError(msg)
-        return tuple(sorted(norm, key=lambda m: m.cell_id))
+        if len(normalized) < 2:
+            raise ValueError("gang workload submission requires at least two members")
+        if len({member.cell_id for member in normalized}) != len(normalized):
+            raise ValueError("gang workload member cell IDs must be unique")
+        if len({member.agent_endpoint for member in normalized}) != 1:
+            raise ValueError("gang workload members must use one agent endpoint")
+        generations = {member.mutation.generation for member in normalized}
+        if len(generations) != 1:
+            raise ValueError("gang workload member generations must match")
+        return tuple(sorted(normalized, key=lambda member: member.cell_id))
 
     def claim_gang_workload_fence(
         self,
@@ -705,58 +944,145 @@ class FleetStateStore:
         coordinator_cell_id: str,
         members: tp.Sequence[tp.Mapping[str, JsonValue]],
     ) -> JsonObject:
-        norm = self._canonical_gang_members(members)
-        if coordinator_cell_id != norm[0].cell_id:
+        """Claim one workload fence shared by a set of independently fenced cells."""
+
+        normalized_members = self._canonical_gang_members(members)
+        if coordinator_cell_id != normalized_members[0].cell_id:
             raise ValueError("native gang coordinator must be the lexicographically first member cell")
         if not isinstance(remote_id, str) or not remote_id or remote_id != remote_id.strip():
             raise ValueError("gang workload remote_id must be non-empty and trimmed")
-        gen = norm[0].mutation.generation
-        payload: JsonObject = {
-            "kind": "gang",
-            "generation": gen,
-            "remote_id": remote_id,
-            "coordinator_cell_id": coordinator_cell_id,
-            "members": [model_json(m) for m in norm],
-        }
-        return self._claim_fence(workload_id, gen, payload, for_gang=True)
+        generation = normalized_members[0].mutation.generation
+        serialized_members = [model_json(member) for member in normalized_members]
+        claimed: dict[str, JsonObject] = {}
+
+        def predecessor_from(current: JsonObject) -> JsonObject | None:
+            if current.get("kind") == "gang":
+                prior_members = current.get("members")
+                if isinstance(prior_members, list):
+                    prior_remote_id = current.get("remote_id")
+                    prior_coordinator = current.get("coordinator_cell_id")
+                    if not isinstance(prior_remote_id, str) or not isinstance(prior_coordinator, str):
+                        raise FleetStateSchemaError("gang workload predecessor identity is malformed")
+                    return {
+                        "kind": "gang",
+                        "remote_id": prior_remote_id,
+                        "coordinator_cell_id": prior_coordinator,
+                        "members": [dict(member) for member in prior_members if is_json_object(member)],
+                    }
+                return None
+            if current.get("remote_id") and current.get("cell_id"):
+                prior_remote_id = current.get("remote_id")
+                prior_cell_id = current.get("cell_id")
+                prior_token = current.get("fencing_token")
+                if not all(isinstance(item, str) for item in (prior_remote_id, prior_cell_id, prior_token)):
+                    raise FleetStateSchemaError("single workload predecessor identity is malformed")
+                return {
+                    "kind": "single",
+                    "remote_id": prior_remote_id,
+                    "cell_id": prior_cell_id,
+                    "generation": _required_generation(current, context=f"workload {workload_id!r}"),
+                    "fencing_token": prior_token,
+                }
+            return None
+
+        def update(document: JsonObject) -> None:
+            fences = _object_field(document, "workload_fences")
+            current = fences.get(workload_id)
+            if is_json_object(current):
+                current_generation = _required_generation(current, context=f"workload {workload_id!r}")
+                if generation < current_generation:
+                    raise StaleFenceError(
+                        f"generation {generation} is older than workload {workload_id!r} generation {current_generation}"
+                    )
+                if generation == current_generation:
+                    if (
+                        current.get("kind") != "gang"
+                        or current.get("remote_id") != remote_id
+                        or current.get("coordinator_cell_id") != coordinator_cell_id
+                        or current.get("members") != serialized_members
+                    ):
+                        raise StaleFenceError(
+                            f"native gang does not own workload {workload_id!r} generation {current_generation}"
+                        )
+                    claimed["fence"] = dict(current)
+                    return
+
+            predecessors: list[JsonObject] = []
+            if is_json_object(current):
+                raw_predecessors = current.get("predecessors")
+                if isinstance(raw_predecessors, list):
+                    predecessors.extend(dict(item) for item in raw_predecessors if is_json_object(item))
+                prior = predecessor_from(current)
+                if prior is not None:
+                    predecessors.append(prior)
+            unique = {
+                (
+                    str(item.get("kind", "single")),
+                    str(item.get("remote_id", "")),
+                    repr(item.get("members", item.get("cell_id"))),
+                ): item
+                for item in predecessors
+                if item.get("remote_id")
+            }
+            fence: JsonObject = {
+                "kind": "gang",
+                "generation": generation,
+                "remote_id": remote_id,
+                "coordinator_cell_id": coordinator_cell_id,
+                "members": serialized_members,
+                **({"predecessors": list(unique.values())} if unique else {}),
+            }
+            fences[workload_id] = fence
+            claimed["fence"] = fence
+
+        self.backend.update(update)
+        return dict(claimed["fence"])
 
     def clear_workload_predecessors(self, workload_id: str, generation: int, fencing_token: str) -> None:
         def update(document: JsonObject) -> None:
-            cur = _object_field(document, "workload_fences").get(workload_id)
-            if not is_json_object(cur):
+            current = _object_field(document, "workload_fences").get(workload_id)
+            if not is_json_object(current):
                 raise StaleFenceError(f"workload {workload_id!r} has no durable fence")
-            cur_gen = _required_generation(cur, context=f"workload {workload_id!r}")
-            if generation != cur_gen or cur.get("fencing_token") != fencing_token:
+            current_generation = _required_generation(current, context=f"workload {workload_id!r}")
+            if generation != current_generation or current.get("fencing_token") != fencing_token:
                 raise StaleFenceError(
-                    f"generation {generation} does not own workload {workload_id!r} generation {cur_gen}"
+                    f"generation {generation} does not own workload {workload_id!r} generation {current_generation}"
                 )
-            cur.pop("predecessors", None)
+            current.pop("predecessors", None)
 
         self.backend.update(update)
 
     def clear_gang_workload_predecessors(
-        self, workload_id: str, *, members: tp.Sequence[tp.Mapping[str, JsonValue]]
+        self,
+        workload_id: str,
+        *,
+        members: tp.Sequence[tp.Mapping[str, JsonValue]],
     ) -> None:
-        norm = self._canonical_gang_members(members)
-        gen, serialized = norm[0].mutation.generation, [model_json(m) for m in norm]
+        """Clear predecessors only when the caller owns the complete gang fence."""
+
+        normalized_members = self._canonical_gang_members(members)
+        generation = normalized_members[0].mutation.generation
+        serialized_members = [model_json(member) for member in normalized_members]
 
         def update(document: JsonObject) -> None:
-            cur = _object_field(document, "workload_fences").get(workload_id)
+            current = _object_field(document, "workload_fences").get(workload_id)
             if (
-                not is_json_object(cur)
-                or cur.get("kind") != "gang"
-                or _required_generation(cur, context=f"workload {workload_id!r}") != gen
-                or cur.get("members") != serialized
+                not is_json_object(current)
+                or current.get("kind") != "gang"
+                or _required_generation(current, context=f"workload {workload_id!r}") != generation
+                or current.get("members") != serialized_members
             ):
-                raise StaleFenceError(f"native gang does not own workload {workload_id!r} generation {gen}")
-            cur.pop("predecessors", None)
+                raise StaleFenceError(f"native gang does not own workload {workload_id!r} generation {generation}")
+            current.pop("predecessors", None)
 
         self.backend.update(update)
 
     def acquire_lease(self, *, ttl: float | None = None) -> bool:
-        owner, now = self._holder(), time.time()
+        acquired: dict[str, bool] = {}
+        owner = self._holder()
+        now = time.time()
 
-        def update(document: JsonObject) -> bool:
+        def update(document: JsonObject) -> None:
             current = document.get("lease")
             if (
                 is_json_object(current)
@@ -764,31 +1090,38 @@ class FleetStateStore:
                 and _lease_expiry(current) > now
                 and not _holder_is_dead(str(current.get("holder", "")))
             ):
-                return False
-            expires = now + (self.lease_ttl_s if ttl is None else ttl)
+                acquired["ok"] = False
+                return
+            expires = now + (ttl if ttl is not None else self.lease_ttl_s)
             if is_json_object(current) and current.get("holder") == owner:
                 expires = max(expires, _lease_expiry(current))
             document["lease"] = {"holder": owner, "expires": expires}
-            return True
+            acquired["ok"] = True
 
-        return self._run_update(update)
+        self.backend.update(update)
+        return bool(acquired.get("ok"))
 
     def release_lease(self) -> None:
         owner = self._holder()
 
         def update(document: JsonObject) -> None:
-            if is_json_object(cur := document.get("lease")) and cur.get("holder") == owner:
+            current = document.get("lease")
+            if is_json_object(current) and current.get("holder") == owner:
                 document["lease"] = None
 
         self.backend.update(update)
 
     def lease_holder(self) -> str | None:
-        current = self.backend.read()[0].get("lease")
+        document, _ = self.backend.read()
+        current = document.get("lease")
         if not is_json_object(current) or _lease_expiry(current) <= time.time():
             return None
-        return val if isinstance(val := current.get("holder"), str) and val else None
+        value = current.get("holder")
+        return value if isinstance(value, str) and value else None
 
     def require_lease(self) -> None:
+        """Fail if this store no longer owns a live fleet mutation lease."""
+
         if self.lease_holder() != self._holder():
             raise StaleFenceError("Eyvan fleet mutation lease ownership was lost")
 
@@ -828,11 +1161,23 @@ class FleetStateStore:
                 self.release_lease()
 
     @contextmanager
-    def workload_submission(self, workload_id: str, cell_id: str, remote_id: str, generation: int, fencing_token: str):
+    def workload_submission(
+        self,
+        workload_id: str,
+        cell_id: str,
+        remote_id: str,
+        generation: int,
+        fencing_token: str,
+    ):
         with self.exclusive():
-            yield _predecessors(
-                self.claim_workload_fence(workload_id, generation, fencing_token, remote_id=remote_id, cell_id=cell_id)
+            fence = self.claim_workload_fence(
+                workload_id,
+                generation,
+                fencing_token,
+                remote_id=remote_id,
+                cell_id=cell_id,
             )
+            yield _predecessors(fence)
 
     @contextmanager
     def gang_workload_submission(
@@ -843,9 +1188,13 @@ class FleetStateStore:
         coordinator_cell_id: str,
         members: tp.Sequence[tp.Mapping[str, JsonValue]],
     ):
+        """Hold the fleet mutation lease through a fenced multi-cell launch."""
+
         with self.exclusive():
-            yield _predecessors(
-                self.claim_gang_workload_fence(
-                    workload_id, remote_id=remote_id, coordinator_cell_id=coordinator_cell_id, members=members
-                )
+            fence = self.claim_gang_workload_fence(
+                workload_id,
+                remote_id=remote_id,
+                coordinator_cell_id=coordinator_cell_id,
+                members=members,
             )
+            yield _predecessors(fence)
