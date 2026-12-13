@@ -19,22 +19,18 @@ export interface AttachmentClient {
   listDiscoveredTpus?: (signal?: AbortSignal) => Promise<DiscoveredTpus>;
 }
 
-const ATTACH_FALLBACK = "Unable to attach this machine.";
-const EMPTY_FIELDS = { target: "", fleet: "", advanced: false, project: "", zone: "" };
-
-export function AddTpuModal({
-  open,
-  client,
-  onClose,
-  onConnected,
-  initial = null,
-}: {
+interface AddTpuModalProps {
   open: boolean;
   client: AttachmentClient;
   onClose: () => void;
   onConnected: () => Promise<void>;
   initial?: AttachmentInput | null;
-}) {
+}
+
+const ATTACH_FALLBACK = "Unable to attach this machine.";
+const EMPTY_FIELDS = { target: "", fleet: "", advanced: false, project: "", zone: "" };
+
+export function AddTpuModal({ open, client, onClose, onConnected, initial = null }: AddTpuModalProps) {
   const connectedRef = useRef(onConnected);
   connectedRef.current = onConnected;
   const [f, patchF, setF] = U.usePatch(EMPTY_FIELDS);
@@ -62,7 +58,8 @@ export function AddTpuModal({
     if (!open) {
       setF(EMPTY_FIELDS);
       patch({ plan: null, error: null, job: null });
-      return resetCopy();
+      resetCopy();
+      return;
     }
     if (!initial) return;
     setF({
@@ -91,11 +88,11 @@ export function AddTpuModal({
     client
       .listAttachments(ctrl.signal)
       .then((recent) => {
-        if (!ctrl.signal.aborted)
-          patch((p) => ({
-            recent,
-            ...(!initial ? { job: p.job ?? recent.find((c) => c.status === "running") ?? null } : {}),
-          }));
+        if (ctrl.signal.aborted) return;
+        patch((p) => ({
+          recent,
+          ...(!initial ? { job: p.job ?? recent.find((c) => c.status === "running") ?? null } : {}),
+        }));
       })
       .catch((err: unknown) => !ctrl.signal.aborted && patch({ error: errorMessage(err, ATTACH_FALLBACK) }));
     return () => ctrl.abort();
@@ -107,18 +104,19 @@ export function AddTpuModal({
 
   useEffect(() => {
     if (!st.job || st.job.status !== "running") return;
-    const jobId = st.job.id,
-      ctrl = new AbortController();
+    const jobId = st.job.id;
+    const ctrl = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const poll = async () => {
       try {
         const next = await client.getAttachment(jobId, ctrl.signal);
         if (ctrl.signal.aborted) return;
         patch({ job: next, warning: null });
-        if (next.status === "succeeded")
+        if (next.status === "succeeded") {
           void connectedRef
             .current()
             .catch(() => patch({ warning: "Connected. Refresh fleet inventory to see the new cell." }));
+        }
         if (next.status !== "running") return;
       } catch {
         if (ctrl.signal.aborted) return;
@@ -139,6 +137,7 @@ export function AddTpuModal({
     patchF({ [k]: v });
     patch({ plan: null, error: null });
   };
+
   const preview = async (e: FormEvent) => {
     e.preventDefault();
     patch({ busy: true, error: null, plan: null });
@@ -150,6 +149,7 @@ export function AddTpuModal({
       patch({ busy: false });
     }
   };
+
   const connect = async () => {
     patch({ busy: true, error: null });
     try {
@@ -159,10 +159,10 @@ export function AddTpuModal({
     } catch (err) {
       try {
         const jobs = await client.listAttachments();
-        const rec = jobs.find((c) => c.target === input.target && c.status === "running");
+        const recovered = jobs.find((c) => c.target === input.target && c.status === "running");
         patch(
-          rec
-            ? { recent: jobs, job: rec }
+          recovered
+            ? { recent: jobs, job: recovered }
             : {
                 recent: jobs,
                 error: `${errorMessage(err, ATTACH_FALLBACK)} Check recent attachments before trying again.`,
@@ -220,28 +220,48 @@ export function AddTpuModal({
       {!job && (
         <>
           <div className="form-grid form-grid-two">
-            {U.inp(f.advanced ? "TPU name" : "SSH host or IP", f.target, (v) => setField("target", v), {
-              cls: "field field-wide",
-              ph: f.advanced ? "existing-tpu-vm" : "user@203.0.113.20 or 203.0.113.20",
-              required: true,
-              disabled: busy,
-              autoComplete: "off",
-              spellCheck: false,
-            })}
-            {U.inp("Fleet name (optional)", f.fleet, (v) => setField("fleet", v), {
-              cls: "field field-wide",
-              ph: "Chosen automatically when empty",
-              disabled: busy,
-            })}
+            <U.Field label={f.advanced ? "TPU name" : "SSH host or IP"} className="field field-wide">
+              <input
+                value={f.target}
+                placeholder={f.advanced ? "existing-tpu-vm" : "user@203.0.113.20 or 203.0.113.20"}
+                onChange={(e) => setField("target", e.target.value)}
+                required
+                disabled={busy}
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </U.Field>
+            <U.Field label="Fleet name (optional)" className="field field-wide">
+              <input
+                value={f.fleet}
+                onChange={(e) => setField("fleet", e.target.value)}
+                disabled={busy}
+                placeholder="Chosen automatically when empty"
+              />
+            </U.Field>
           </div>
-          {U.check("Advanced: TPU name + project + zone", f.advanced, (v) => setField("advanced", v), {
-            cls: "attachment-advanced",
-            disabled: busy,
-          })}
+          <label className="attachment-advanced">
+            <input
+              type="checkbox"
+              checked={f.advanced}
+              disabled={busy}
+              onChange={(e) => setField("advanced", e.target.checked)}
+            />
+            Advanced: TPU name + project + zone
+          </label>
           {f.advanced && (
             <div className="form-grid form-grid-two">
-              {U.inp("GCP project", f.project, (v) => setField("project", v), { disabled: busy })}
-              {U.inp("Zone", f.zone, (v) => setField("zone", v), { ph: "us-east5-a", disabled: busy })}
+              <U.Field label="GCP project">
+                <input value={f.project} onChange={(e) => setField("project", e.target.value)} disabled={busy} />
+              </U.Field>
+              <U.Field label="Zone">
+                <input
+                  value={f.zone}
+                  placeholder="us-east5-a"
+                  onChange={(e) => setField("zone", e.target.value)}
+                  disabled={busy}
+                />
+              </U.Field>
             </div>
           )}
         </>
@@ -256,11 +276,11 @@ export function AddTpuModal({
             ["Endpoint mode", plan.summary.endpoint_mode ?? "Unknown"],
           ])}
           <ol className="attachment-steps">
-            {plan.actions.map((a, i) => (
-              <li key={`${i}-${a.step}`}>
-                <span className="monospace">{a.step}</span>
-                <span>{a.summary}</span>
-                <small>{a.mutates ? "change" : "read"}</small>
+            {plan.actions.map((action, i) => (
+              <li key={`${i}-${action.step}`}>
+                <span className="monospace">{action.step}</span>
+                <span>{action.summary}</span>
+                <small>{action.mutates ? "change" : "read"}</small>
               </li>
             ))}
           </ol>
