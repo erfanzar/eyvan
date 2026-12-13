@@ -4,6 +4,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! Object-store readers for local filesystems and GCS JSON API.
+//!
+//! Mirrors `eyvan/track/_store.py` and `eyvan/track/_gcs.py`:
+//! - Strict key validation refusing path traversal.
+//! - Local filesystem reads using `O_NOFOLLOW`/`O_NONBLOCK` and regular-file checks.
+//! - GCS HTTP JSON API reads with `rustls-tls`, disabled redirects, bounded
+//!   streaming reads (`MAX_OBJECT_BYTES = 256 MiB`), ADC / GCE metadata token
+//!   caching with proactive refresh, and credential-free error messages.
 
 use std::collections::HashSet;
 use std::ffi::CString;
@@ -16,12 +23,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use eyvan_common::http::{
-    build_direct_http_client, build_no_redirect_http_client, read_bounded_response,
-    BoundedReadError,
-};
-pub use eyvan_common::path::expand_tilde;
-use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
+use reqwest::redirect::Policy;
 use reqwest::Client;
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -33,16 +36,39 @@ const DEFAULT_API_ROOT: &str = "https://storage.googleapis.com";
 const DEFAULT_METADATA_URL: &str =
     "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token";
 const DEFAULT_OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-const INVALID_GCS_URI_MSG: &str =
-    "tracking GCS URI must be gs://bucket with an optional relative prefix";
-const TOKEN_ERR_MSG: &str = "could not obtain a tracking GCS access token";
-const LIST_ERR_MSG: &str = "tracking GCS listing returned an invalid response";
 
-const PATH_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'_')
-    .remove(b'~');
+// Match Python `urllib.parse.quote(s, safe='')` / `safe='/'` (unreserved: A-Z a-z 0-9 - . _ ~).
+const PATH_ENCODE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'!')
+    .add(b'"')
+    .add(b'#')
+    .add(b'$')
+    .add(b'%')
+    .add(b'&')
+    .add(b'\'')
+    .add(b'(')
+    .add(b')')
+    .add(b'*')
+    .add(b'+')
+    .add(b',')
+    .add(b'/')
+    .add(b':')
+    .add(b';')
+    .add(b'<')
+    .add(b'=')
+    .add(b'>')
+    .add(b'?')
+    .add(b'@')
+    .add(b'[')
+    .add(b'\\')
+    .add(b']')
+    .add(b'^')
+    .add(b'`')
+    .add(b'{')
+    .add(b'|')
+    .add(b'}');
+
 const PREFIX_ENCODE_SET: &AsciiSet = &PATH_ENCODE_SET.remove(b'/');
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,23 +83,16 @@ pub enum StoreError {
 impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            StoreError::InvalidUri(m) | StoreError::InvalidKey(m) | StoreError::Io(m) => {
-                f.write_str(m)
-            }
+            StoreError::InvalidUri(msg) => f.write_str(msg),
+            StoreError::InvalidKey(msg) => f.write_str(msg),
             StoreError::NotFound => f.write_str("tracking object not found"),
             StoreError::SizeLimit => f.write_str("tracking object exceeds the byte limit"),
+            StoreError::Io(msg) => f.write_str(msg),
         }
     }
 }
 
 impl std::error::Error for StoreError {}
-
-fn map_bounded_read_err(err: BoundedReadError) -> StoreError {
-    match err {
-        BoundedReadError::SizeLimit => StoreError::SizeLimit,
-        BoundedReadError::Transport(_) => StoreError::Io("tracking GCS HTTP request failed".into()),
-    }
-}
 
 pub fn validate_key(key: &str, allow_empty: bool) -> Result<String, StoreError> {
     if key.is_empty() && allow_empty {
@@ -90,13 +109,27 @@ pub fn validate_key(key: &str, allow_empty: bool) -> Result<String, StoreError> 
     let parts: Vec<&str> = stripped.split('/').collect();
     if parts
         .iter()
-        .any(|p| p.is_empty() || matches!(*p, "." | ".."))
+        .any(|p| p.is_empty() || *p == "." || *p == "..")
     {
         return Err(StoreError::InvalidKey("invalid store key".into()));
     }
     Ok(parts.join("/"))
 }
 
+pub fn expand_tilde(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    } else if path == "~" {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home);
+        }
+    }
+    PathBuf::from(path)
+}
+
+/// Resolve a path like Python's `Path.expanduser().resolve()` even when leaf dirs do not exist yet.
 fn resolve_path(path: &Path) -> PathBuf {
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -108,15 +141,18 @@ fn resolve_path(path: &Path) -> PathBuf {
     if let Ok(canon) = std::fs::canonicalize(&abs) {
         return canon;
     }
+    // Walk ancestors until we find one that exists and can be canonicalized.
     let mut existing = abs.as_path();
-    let mut tail = Vec::new();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
     while let Some(parent) = existing.parent() {
         if let Some(name) = existing.file_name() {
             tail.push(name.to_os_string());
         }
         existing = parent;
         if let Ok(mut canon) = std::fs::canonicalize(existing) {
-            canon.extend(tail.into_iter().rev());
+            for comp in tail.into_iter().rev() {
+                canon.push(comp);
+            }
             return normalize_lexical(&canon);
         }
     }
@@ -145,7 +181,8 @@ pub struct LocalTrackingStore {
 
 impl LocalTrackingStore {
     pub fn new(directory: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let resolved = resolve_path(&expand_tilde(&directory.as_ref().to_string_lossy()));
+        let expanded = expand_tilde(&directory.as_ref().to_string_lossy());
+        let resolved = resolve_path(&expanded);
         let root_uri = Url::from_file_path(&resolved)
             .map_err(|_| {
                 StoreError::InvalidUri("could not build file:// URI for local store".into())
@@ -165,22 +202,18 @@ impl LocalTrackingStore {
         &self.directory
     }
 
-    fn map_open_err(msg: &str) -> StoreError {
-        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::NotFound {
-            StoreError::NotFound
-        } else {
-            StoreError::Io(msg.into())
-        }
-    }
-
     fn open_parent(&self, parts: &[&str]) -> Result<OwnedFd, StoreError> {
         let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
         let root_c = CString::new(self.directory.as_os_str().as_bytes())
             .map_err(|_| StoreError::Io("invalid directory path".into()))?;
         let mut fd = unsafe { libc::open(root_c.as_ptr(), flags) };
         if fd < 0 {
-            return Err(Self::map_open_err(
-                "could not open tracking store directory (symlinks are not allowed)",
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return Err(StoreError::NotFound);
+            }
+            return Err(StoreError::Io(
+                "could not open tracking store directory (symlinks are not allowed)".into(),
             ));
         }
         for &part in parts {
@@ -189,8 +222,12 @@ impl LocalTrackingStore {
             let child = unsafe { libc::openat(fd, part_c.as_ptr(), flags) };
             unsafe { libc::close(fd) };
             if child < 0 {
-                return Err(Self::map_open_err(
-                    "could not read tracking object (symlinks are not allowed)",
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    return Err(StoreError::NotFound);
+                }
+                return Err(StoreError::Io(
+                    "could not read tracking object (symlinks are not allowed)".into(),
                 ));
             }
             fd = child;
@@ -209,8 +246,12 @@ impl LocalTrackingStore {
             )
         };
         if fd < 0 {
-            return Err(Self::map_open_err(
-                "could not read tracking object (symlinks are not allowed)",
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                return Err(StoreError::NotFound);
+            }
+            return Err(StoreError::Io(
+                "could not read tracking object (symlinks are not allowed)".into(),
             ));
         }
         let mut file = unsafe { File::from_raw_fd(fd) };
@@ -225,16 +266,16 @@ impl LocalTrackingStore {
         if meta.len() > max_bytes as u64 {
             return Err(StoreError::SizeLimit);
         }
-        let mut output = Vec::with_capacity((meta.len() as usize).min(max_bytes).min(1024 * 1024));
-        (&mut file)
-            .take((max_bytes as u64).saturating_add(1))
+        let cap = (meta.len() as usize).min(max_bytes).min(1024 * 1024);
+        let mut output = Vec::with_capacity(cap);
+        let mut limited = (&mut file).take((max_bytes as u64).saturating_add(1));
+        limited
             .read_to_end(&mut output)
             .map_err(|_| StoreError::Io("could not read tracking object".into()))?;
         if output.len() > max_bytes {
-            Err(StoreError::SizeLimit)
-        } else {
-            Ok(output)
+            return Err(StoreError::SizeLimit);
         }
+        Ok(output)
     }
 
     pub fn get_bounded(&self, key: &str, max_bytes: usize) -> Result<Vec<u8>, StoreError> {
@@ -271,24 +312,31 @@ impl LocalTrackingStore {
 }
 
 struct OwnedFd(RawFd);
+
 impl Drop for OwnedFd {
     fn drop(&mut self) {
-        unsafe { libc::close(self.0) };
+        unsafe {
+            libc::close(self.0);
+        }
     }
 }
 
 fn walk_dir_fd(parent_fd: RawFd, relative: &str, keys: &mut Vec<String>) -> Result<(), StoreError> {
-    let symlink_err =
-        || StoreError::Io("could not list tracking objects (symlinks are not allowed)".into());
+    // Duplicate fd so fdopendir takes ownership of the dup while parent_fd stays valid.
     let dup_fd = unsafe { libc::dup(parent_fd) };
     if dup_fd < 0 {
-        return Err(symlink_err());
+        return Err(StoreError::Io(
+            "could not list tracking objects (symlinks are not allowed)".into(),
+        ));
     }
     let dir = unsafe { libc::fdopendir(dup_fd) };
     if dir.is_null() {
         unsafe { libc::close(dup_fd) };
-        return Err(symlink_err());
+        return Err(StoreError::Io(
+            "could not list tracking objects (symlinks are not allowed)".into(),
+        ));
     }
+
     struct DirGuard(*mut libc::DIR);
     impl Drop for DirGuard {
         fn drop(&mut self) {
@@ -303,8 +351,9 @@ fn walk_dir_fd(parent_fd: RawFd, relative: &str, keys: &mut Vec<String>) -> Resu
             break;
         }
         let name_cstr = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
-        let Ok(name) = name_cstr.to_str() else {
-            continue;
+        let name = match name_cstr.to_str() {
+            Ok(s) => s,
+            Err(_) => continue,
         };
         if name == "." || name == ".." || name.starts_with(".tmp-") {
             continue;
@@ -314,34 +363,39 @@ fn walk_dir_fd(parent_fd: RawFd, relative: &str, keys: &mut Vec<String>) -> Resu
         } else {
             format!("{relative}/{name}")
         };
+
+        // Check entry type via fstatat(..., AT_SYMLINK_NOFOLLOW) so symlinks are never followed
+        // and filesystems returning DT_UNKNOWN are handled accurately.
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe {
+        let rc = unsafe {
             libc::fstatat(
                 parent_fd,
                 name_cstr.as_ptr(),
                 &mut st,
                 libc::AT_SYMLINK_NOFOLLOW,
             )
-        } != 0
-        {
+        };
+        if rc != 0 {
             continue;
         }
-        match st.st_mode & libc::S_IFMT {
-            libc::S_IFREG => keys.push(key),
-            libc::S_IFDIR => {
-                let child = unsafe {
-                    libc::openat(
-                        parent_fd,
-                        name_cstr.as_ptr(),
-                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
-                    )
-                };
-                if child < 0 {
-                    return Err(symlink_err());
-                }
-                walk_dir_fd(OwnedFd(child).0, &key, keys)?;
+        let file_type = st.st_mode & libc::S_IFMT;
+        if file_type == libc::S_IFREG {
+            keys.push(key);
+        } else if file_type == libc::S_IFDIR {
+            let child = unsafe {
+                libc::openat(
+                    parent_fd,
+                    name_cstr.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+                )
+            };
+            if child < 0 {
+                return Err(StoreError::Io(
+                    "could not list tracking objects (symlinks are not allowed)".into(),
+                ));
             }
-            _ => {}
+            let owned = OwnedFd(child);
+            walk_dir_fd(owned.0, &key, keys)?;
         }
     }
     Ok(())
@@ -363,16 +417,18 @@ impl fmt::Debug for CachedToken {
 
 #[derive(Clone)]
 pub enum GcsAuthMode {
+    /// Standard ADC authorized_user file if present, otherwise GCE metadata server.
     Default,
+    /// Fixed bearer token (used in offline tests).
     Static(String),
 }
 
 impl fmt::Debug for GcsAuthMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            GcsAuthMode::Default => "GcsAuthMode::Default",
-            GcsAuthMode::Static(_) => "GcsAuthMode::Static([REDACTED])",
-        })
+        match self {
+            GcsAuthMode::Default => f.write_str("GcsAuthMode::Default"),
+            GcsAuthMode::Static(_) => f.write_str("GcsAuthMode::Static([REDACTED])"),
+        }
     }
 }
 
@@ -407,13 +463,16 @@ impl fmt::Debug for GcsTrackingStore {
 
 fn is_valid_bucket(bucket: &str) -> bool {
     let b = bucket.as_bytes();
-    let edge = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
-    (3..=222).contains(&b.len())
-        && edge(b[0])
-        && edge(b[b.len() - 1])
-        && b[1..b.len() - 1]
-            .iter()
-            .all(|&c| edge(c) || matches!(c, b'.' | b'_' | b'-'))
+    if b.len() < 3 || b.len() > 222 {
+        return false;
+    }
+    let edge_ok = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    if !edge_ok(b[0]) || !edge_ok(b[b.len() - 1]) {
+        return false;
+    }
+    b[1..b.len() - 1]
+        .iter()
+        .all(|&c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'.' | b'_' | b'-'))
 }
 
 impl GcsTrackingStore {
@@ -434,31 +493,49 @@ impl GcsTrackingStore {
         oauth_token_url: String,
         auth: GcsAuthMode,
     ) -> Result<Self, StoreError> {
-        let rest = uri
-            .strip_prefix("gs://")
-            .ok_or_else(|| StoreError::InvalidUri(INVALID_GCS_URI_MSG.into()))?;
+        // Parse directly without WHATWG URL dot-segment normalization so `gs://bucket/../x`
+        // is rejected rather than silently normalized to `gs://bucket/x`.
+        let rest = uri.strip_prefix("gs://").ok_or_else(|| {
+            StoreError::InvalidUri(
+                "tracking GCS URI must be gs://bucket with an optional relative prefix".into(),
+            )
+        })?;
         if rest.contains('?') || rest.contains('#') {
-            return Err(StoreError::InvalidUri(INVALID_GCS_URI_MSG.into()));
+            return Err(StoreError::InvalidUri(
+                "tracking GCS URI must be gs://bucket with an optional relative prefix".into(),
+            ));
         }
-        let (bucket, raw_path) = rest.split_once('/').unwrap_or((rest, ""));
-        if !is_valid_bucket(bucket) {
-            return Err(StoreError::InvalidUri(INVALID_GCS_URI_MSG.into()));
+        let (authority, raw_path) = match rest.split_once('/') {
+            Some((a, p)) => (a, p),
+            None => (rest, ""),
+        };
+        if !is_valid_bucket(authority) {
+            return Err(StoreError::InvalidUri(
+                "tracking GCS URI must be gs://bucket with an optional relative prefix".into(),
+            ));
         }
+        let bucket = authority;
         let decoded_path = percent_decode_str(raw_path)
             .decode_utf8()
             .map_err(|_| StoreError::InvalidUri("invalid UTF-8 in GCS URI path".into()))?;
-        let prefix = validate_key(decoded_path.trim_start_matches('/'), true)?;
+        let raw_prefix = decoded_path.trim_start_matches('/');
+        let prefix = validate_key(raw_prefix, true)?;
         let root_uri = if prefix.is_empty() {
             format!("gs://{bucket}")
         } else {
-            format!(
-                "gs://{bucket}/{}",
-                utf8_percent_encode(&prefix, PREFIX_ENCODE_SET)
-            )
+            let encoded = utf8_percent_encode(&prefix, PREFIX_ENCODE_SET).to_string();
+            format!("gs://{bucket}/{encoded}")
         };
-        let client = build_no_redirect_http_client(Duration::from_secs(30))
+        let client = Client::builder()
+            .redirect(Policy::none())
+            .timeout(Duration::from_secs(30))
+            .build()
             .map_err(|_| StoreError::Io("could not construct GCS HTTP client".into()))?;
-        let metadata_client = build_direct_http_client(None, Some(Duration::from_secs(10)))
+        let metadata_client = Client::builder()
+            .redirect(Policy::none())
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
             .map_err(|_| StoreError::Io("could not construct metadata HTTP client".into()))?;
         Ok(Self {
             bucket: bucket.to_owned(),
@@ -485,22 +562,21 @@ impl GcsTrackingStore {
         url: &str,
         headers: &[(String, String)],
         max_bytes: usize,
-        use_metadata: bool,
+        use_metadata_client: bool,
     ) -> Result<(u16, Vec<u8>), StoreError> {
         if let Some(ref tr) = self.transport {
             let (status, body) = tr("GET", url, headers, None)?;
-            return if body.len() > max_bytes {
-                Err(StoreError::SizeLimit)
-            } else {
-                Ok((status, body))
-            };
+            if body.len() > max_bytes {
+                return Err(StoreError::SizeLimit);
+            }
+            return Ok((status, body));
         }
-        let mut req = if use_metadata {
+        let http_client = if use_metadata_client {
             &self.metadata_client
         } else {
             &self.client
-        }
-        .get(url);
+        };
+        let mut req = http_client.get(url);
         for (k, v) in headers {
             req = req.header(k.as_str(), v.as_str());
         }
@@ -509,12 +585,8 @@ impl GcsTrackingStore {
             .await
             .map_err(|_| StoreError::Io("tracking GCS HTTP request failed".into()))?;
         let status = resp.status().as_u16();
-        Ok((
-            status,
-            read_bounded_response(resp, max_bytes)
-                .await
-                .map_err(map_bounded_read_err)?,
-        ))
+        let body = Self::read_bounded_response(resp, max_bytes).await?;
+        Ok((status, body))
     }
 
     pub fn root(&self) -> &str {
@@ -526,22 +598,47 @@ impl GcsTrackingStore {
         Ok(if self.prefix.is_empty() {
             normalized
         } else {
-            format!("{}/{normalized}", self.prefix)
+            format!("{}/{}", self.prefix, normalized)
         })
+    }
+
+    async fn read_bounded_response(
+        mut response: reqwest::Response,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, StoreError> {
+        if let Some(len) = response.content_length() {
+            if len > max_bytes as u64 {
+                return Err(StoreError::SizeLimit);
+            }
+        }
+        let mut out = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| StoreError::Io("tracking GCS HTTP request failed".into()))?
+        {
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(StoreError::SizeLimit);
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
     }
 
     async fn access_token(&self) -> Result<String, StoreError> {
         if let GcsAuthMode::Static(ref tok) = self.auth {
             if tok.is_empty() || tok.contains('\r') || tok.contains('\n') {
-                return Err(StoreError::Io(TOKEN_ERR_MSG.into()));
+                return Err(StoreError::Io(
+                    "could not obtain a tracking GCS access token".into(),
+                ));
             }
             return Ok(tok.clone());
         }
         let mut guard = self.token_cache.lock().await;
         let now = Instant::now();
-        if let Some(ref c) = *guard {
-            if now < c.expires_at {
-                return Ok(c.token.clone());
+        if let Some(ref cached) = *guard {
+            if now < cached.expires_at {
+                return Ok(cached.token.clone());
             }
         }
         let (token, expires_in) = match self.try_adc_authorized_user_token().await {
@@ -549,36 +646,17 @@ impl GcsTrackingStore {
             _ => self.fetch_metadata_token().await?,
         };
         if token.is_empty() || token.contains('\r') || token.contains('\n') {
-            return Err(StoreError::Io(TOKEN_ERR_MSG.into()));
+            return Err(StoreError::Io(
+                "could not obtain a tracking GCS access token".into(),
+            ));
         }
-        let ttl = (expires_in - 60.0f64.min(expires_in / 10.0)).max(1.0);
+        let margin = 60.0f64.min(expires_in / 10.0);
+        let ttl = (expires_in - margin).max(1.0);
         *guard = Some(CachedToken {
             token: token.clone(),
             expires_at: now + Duration::from_secs_f64(ttl),
         });
         Ok(token)
-    }
-
-    fn parse_token_json(
-        body: &[u8],
-        default_ttl: Option<f64>,
-        msg: &str,
-    ) -> Result<(String, f64), StoreError> {
-        let bad = || StoreError::Io(msg.into());
-        let record: Value = serde_json::from_slice(body).map_err(|_| bad())?;
-        let token = record
-            .get("access_token")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(bad)?
-            .to_owned();
-        let ttl = record
-            .get("expires_in")
-            .and_then(Value::as_f64)
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .or(default_ttl)
-            .ok_or_else(bad)?;
-        Ok((token, ttl))
     }
 
     async fn try_adc_authorized_user_token(&self) -> Result<Option<(String, f64)>, StoreError> {
@@ -592,22 +670,34 @@ impl GcsTrackingStore {
                     PathBuf::from(h).join(".config/gcloud/application_default_credentials.json")
                 })
             });
-        let Some(path) = adc_path.filter(|p| p.is_file()) else {
-            return Ok(None);
+        let path = match adc_path {
+            Some(p) if p.is_file() => p,
+            _ => return Ok(None),
         };
-        let err = || StoreError::Io(TOKEN_ERR_MSG.into());
-        let parsed: Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).map_err(|_| err())?)
-                .map_err(|_| err())?;
+        let content = std::fs::read_to_string(&path)
+            .map_err(|_| StoreError::Io("could not obtain a tracking GCS access token".into()))?;
+        let parsed: Value = serde_json::from_str(&content)
+            .map_err(|_| StoreError::Io("could not obtain a tracking GCS access token".into()))?;
         if parsed.get("type").and_then(Value::as_str) != Some("authorized_user") {
             return Ok(None);
         }
-        let req = |k: &str| parsed.get(k).and_then(Value::as_str).ok_or_else(err);
+        let client_id = parsed
+            .get("client_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| StoreError::Io("could not obtain a tracking GCS access token".into()))?;
+        let client_secret = parsed
+            .get("client_secret")
+            .and_then(Value::as_str)
+            .ok_or_else(|| StoreError::Io("could not obtain a tracking GCS access token".into()))?;
+        let refresh_token = parsed
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .ok_or_else(|| StoreError::Io("could not obtain a tracking GCS access token".into()))?;
         let form = [
             ("grant_type", "refresh_token"),
-            ("client_id", req("client_id")?),
-            ("client_secret", req("client_secret")?),
-            ("refresh_token", req("refresh_token")?),
+            ("client_id", client_id),
+            ("client_secret", client_secret),
+            ("refresh_token", refresh_token),
         ];
         let resp = self
             .client
@@ -622,14 +712,21 @@ impl GcsTrackingStore {
                 resp.status().as_u16()
             )));
         }
-        let body = read_bounded_response(resp, 1024 * 1024)
-            .await
-            .map_err(map_bounded_read_err)?;
-        Ok(Some(Self::parse_token_json(
-            &body,
-            Some(3600.0),
-            TOKEN_ERR_MSG,
-        )?))
+        let body = Self::read_bounded_response(resp, 1024 * 1024).await?;
+        let record: Value = serde_json::from_slice(&body)
+            .map_err(|_| StoreError::Io("could not obtain a tracking GCS access token".into()))?;
+        let access_token = record
+            .get("access_token")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| StoreError::Io("could not obtain a tracking GCS access token".into()))?
+            .to_owned();
+        let expires_in = record
+            .get("expires_in")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(3600.0);
+        Ok(Some((access_token, expires_in)))
     }
 
     async fn fetch_metadata_token(&self) -> Result<(String, f64), StoreError> {
@@ -642,31 +739,53 @@ impl GcsTrackingStore {
                 "tracking GCS metadata token request returned HTTP {status}"
             )));
         }
-        Self::parse_token_json(
-            &body,
-            None,
-            "tracking GCS metadata service returned an invalid token response",
-        )
+        let record: Value = serde_json::from_slice(&body).map_err(|_| {
+            StoreError::Io(
+                "tracking GCS metadata service returned an invalid token response".into(),
+            )
+        })?;
+        let token = record
+            .get("access_token")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                StoreError::Io(
+                    "tracking GCS metadata service returned an invalid token response".into(),
+                )
+            })?
+            .to_owned();
+        let expires_in = record
+            .get("expires_in")
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .ok_or_else(|| {
+                StoreError::Io(
+                    "tracking GCS metadata service returned an invalid token response".into(),
+                )
+            })?;
+        Ok((token, expires_in))
     }
 
     pub async fn get_bounded(&self, key: &str, max_bytes: usize) -> Result<Vec<u8>, StoreError> {
         let name = self.object_name(key)?;
         let token = self.access_token().await?;
+        let bucket_enc = utf8_percent_encode(&self.bucket, PATH_ENCODE_SET);
+        let name_enc = utf8_percent_encode(&name, PATH_ENCODE_SET);
         let url = format!(
-            "{}/storage/v1/b/{}/o/{}?alt=media",
-            self.api_root,
-            utf8_percent_encode(&self.bucket, PATH_ENCODE_SET),
-            utf8_percent_encode(&name, PATH_ENCODE_SET)
+            "{}/storage/v1/b/{bucket_enc}/o/{name_enc}?alt=media",
+            self.api_root
         );
         let headers = [("Authorization".to_owned(), format!("Bearer {token}"))];
         let (status, body) = self.http_get(&url, &headers, max_bytes, false).await?;
-        match status {
-            200 => Ok(body),
-            404 => Err(StoreError::NotFound),
-            _ => Err(StoreError::Io(format!(
-                "tracking GCS download returned HTTP {status}"
-            ))),
+        if status == 404 {
+            return Err(StoreError::NotFound);
         }
+        if status != 200 {
+            return Err(StoreError::Io(format!(
+                "tracking GCS download returned HTTP {status}"
+            )));
+        }
+        Ok(body)
     }
 
     pub async fn get(&self, key: &str) -> Result<Vec<u8>, StoreError> {
@@ -689,19 +808,18 @@ impl GcsTrackingStore {
         let mut keys = HashSet::new();
         let mut page_token = String::new();
         let mut seen_tokens = HashSet::new();
-        let bad = || StoreError::Io(LIST_ERR_MSG.into());
 
         loop {
             let token = self.access_token().await?;
-            let qs = {
-                let mut q = form_urlencoded::Serializer::new(String::new());
-                q.append_pair("prefix", &object_prefix);
+            let query_str = {
+                let mut query = form_urlencoded::Serializer::new(String::new());
+                query.append_pair("prefix", &object_prefix);
                 if !page_token.is_empty() {
-                    q.append_pair("pageToken", &page_token);
+                    query.append_pair("pageToken", &page_token);
                 }
-                q.finish()
+                query.finish()
             };
-            let url = format!("{}/storage/v1/b/{bucket_enc}/o?{qs}", self.api_root);
+            let url = format!("{}/storage/v1/b/{bucket_enc}/o?{query_str}", self.api_root);
             let headers = [("Authorization".to_owned(), format!("Bearer {token}"))];
             let (status, body) = self
                 .http_get(&url, &headers, MAX_OBJECT_BYTES, false)
@@ -711,28 +829,41 @@ impl GcsTrackingStore {
                     "tracking GCS listing returned HTTP {status}"
                 )));
             }
-            let record: Value = serde_json::from_slice(&body).map_err(|_| bad())?;
-            let obj = record.as_object().ok_or_else(bad)?;
+            let record: Value = serde_json::from_slice(&body).map_err(|_| {
+                StoreError::Io("tracking GCS listing returned an invalid response".into())
+            })?;
+            let obj = record.as_object().ok_or_else(|| {
+                StoreError::Io("tracking GCS listing returned an invalid response".into())
+            })?;
             if let Some(items_val) = obj.get("items") {
-                for item in items_val.as_array().ok_or_else(bad)? {
-                    let Some(name) = item
+                let items = items_val.as_array().ok_or_else(|| {
+                    StoreError::Io("tracking GCS listing returned an invalid response".into())
+                })?;
+                for item in items {
+                    let name = item
                         .as_object()
                         .and_then(|m| m.get("name"))
-                        .and_then(Value::as_str)
-                    else {
+                        .and_then(Value::as_str);
+                    let Some(name) = name else {
                         continue;
                     };
-                    if name.starts_with(&object_prefix) && !name.ends_with('/') {
-                        if let Ok(norm) = validate_key(&name[root_prefix.len()..], false) {
-                            keys.insert(norm);
-                        }
+                    if !name.starts_with(&object_prefix) || name.ends_with('/') {
+                        continue;
+                    }
+                    let key = &name[root_prefix.len()..];
+                    if let Ok(norm) = validate_key(key, false) {
+                        keys.insert(norm);
                     }
                 }
             }
             let next_token = match obj.get("nextPageToken") {
                 None | Some(Value::Null) => String::new(),
                 Some(Value::String(s)) => s.clone(),
-                _ => return Err(bad()),
+                _ => {
+                    return Err(StoreError::Io(
+                        "tracking GCS listing returned an invalid response".into(),
+                    ))
+                }
             };
             if next_token.is_empty() {
                 let mut sorted: Vec<String> = keys.into_iter().collect();
@@ -740,7 +871,9 @@ impl GcsTrackingStore {
                 return Ok(sorted);
             }
             if !seen_tokens.insert(next_token.clone()) {
-                return Err(bad());
+                return Err(StoreError::Io(
+                    "tracking GCS listing returned an invalid response".into(),
+                ));
             }
             page_token = next_token;
         }
@@ -854,7 +987,7 @@ mod tests {
             "{:?}",
             CachedToken {
                 token: "synthetic-cached-token".into(),
-                expires_at: Instant::now()
+                expires_at: Instant::now(),
             }
         );
         assert!(!tok_dbg.contains("synthetic-cached-token"));

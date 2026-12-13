@@ -1,14 +1,12 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/eyvan-common",
     "crates/eyvan-gateway",
     "crates/eyvan-tracker",
     "crates/eyvan-native-worker",
     "crates/eyvancore",
 ]
 default-members = [
-    "crates/eyvan-common",
     "crates/eyvan-gateway",
     "crates/eyvan-tracker",
     "crates/eyvan-native-worker",
