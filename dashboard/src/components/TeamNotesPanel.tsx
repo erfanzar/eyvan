@@ -3,14 +3,11 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { MessageSquare, Send, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronRight, MessageSquare, Send, Trash2 } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
-
 import { ApiError } from "../api/client";
 import { formatDateTime } from "../lib/format";
-import { errorMessageOf } from "../lib/usePolledResource";
 import type { CollaborationNote, CollaborationNoteInput } from "../types";
-import * as U from "./ui";
 
 export interface TeamNotesPanelProps {
   targetType: "run" | "experiment";
@@ -40,113 +37,116 @@ export function TeamNotesPanel({
   refreshRevision = 0,
 }: TeamNotesPanelProps) {
   const targetKey = `${targetType}:${targetId}`;
-  const activeKeyRef = useRef(targetKey);
-  activeKeyRef.current = targetKey;
+  const activeTargetKeyRef = useRef(targetKey);
+  activeTargetKeyRef.current = targetKey;
 
   const [open, setOpen] = useState(defaultOpen);
-  const [st, patch] = U.usePatch({
-    body: "",
-    metricRef: "",
-    stepRef: "",
-    submitting: false,
-    deletingId: null as string | null,
-    formError: null as string | null,
-  });
+  const [notesState, setNotesState] = useState<{ targetKey: string; items: CollaborationNote[] } | null>(null);
+  const [unsupported, setUnsupported] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [body, setBody] = useState("");
+  const [metricRef, setMetricRef] = useState("");
+  const [stepRef, setStepRef] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
 
   useEffect(() => {
-    patch({ body: "", metricRef: "", stepRef: "", formError: null, deletingId: null });
-  }, [targetKey, patch]);
+    setBody("");
+    setMetricRef("");
+    setStepRef("");
+    setFormError(null);
+    setLoadError(null);
+    setUnsupported(false);
+    setDeletingId(null);
+  }, [targetKey]);
 
-  const notesRes = U.useQuery(
-    async (s) => {
-      try {
-        return { targetKey, items: await loadNotes(targetType, targetId, s), unsupported: false, loadError: null };
-      } catch (error) {
-        if (error instanceof ApiError && [404, 405, 501].includes(error.status ?? 0)) {
-          return { targetKey, items: [] as CollaborationNote[], unsupported: true, loadError: null };
+  useEffect(() => {
+    const controller = new AbortController();
+    setUnsupported(false);
+    setLoadError(null);
+    loadNotes(targetType, targetId, controller.signal)
+      .then((items) => {
+        if (!controller.signal.aborted) setNotesState({ targetKey, items });
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        if (error instanceof ApiError && (error.status === 404 || error.status === 405 || error.status === 501)) {
+          setUnsupported(true);
+          setNotesState({ targetKey, items: [] });
+        } else {
+          setLoadError(error instanceof Error ? error.message : "Unable to load notes");
+          setNotesState({ targetKey, items: [] });
         }
-        return {
-          targetKey,
-          items: [] as CollaborationNote[],
-          unsupported: false,
-          loadError: errorMessageOf(error, "Unable to load notes"),
-        };
-      }
-    },
-    [loadNotes, targetType, targetId, targetKey],
-    { rev: refreshRevision, keep: false },
-  );
+      });
+    return () => controller.abort();
+  }, [loadNotes, targetType, targetId, targetKey, refreshRevision]);
 
-  const cur = notesRes.data?.targetKey === targetKey ? notesRes.data : null;
-  const notes = cur ? cur.items : null;
-  if (cur?.unsupported) return null;
+  const notes = notesState?.targetKey === targetKey ? notesState.items : null;
 
-  const runScoped = async (
-    busyPatch: Partial<typeof st>,
-    donePatch: Partial<typeof st>,
-    fn: () => Promise<void>,
-    fallback: string,
-  ) => {
-    const submittedKey = targetKey;
-    patch({ ...busyPatch, formError: null });
-    try {
-      await fn();
-    } catch (error) {
-      if (activeKeyRef.current === submittedKey) patch({ formError: errorMessageOf(error, fallback) });
-    } finally {
-      if (activeKeyRef.current === submittedKey) patch(donePatch);
-    }
-  };
+  if (unsupported) return null;
 
   const handleSubmit = async (event: FormEvent) => {
     event.preventDefault();
     if (!onCreateNote) return;
-    const trimmed = st.body.trim();
-    if (!trimmed) return patch({ formError: "Write a note before posting." });
-    const parsedStep = st.stepRef.trim() ? Number.parseInt(st.stepRef.trim(), 10) : null;
-    if (st.stepRef.trim() && (parsedStep === null || !Number.isFinite(parsedStep) || parsedStep < 0)) {
-      return patch({ formError: "Step reference must be a non-negative integer." });
+    const trimmed = body.trim();
+    if (!trimmed) {
+      setFormError("Write a note before posting.");
+      return;
+    }
+    const parsedStep = stepRef.trim() ? Number.parseInt(stepRef.trim(), 10) : null;
+    if (stepRef.trim() && (parsedStep === null || !Number.isFinite(parsedStep) || parsedStep < 0)) {
+      setFormError("Step reference must be a non-negative integer.");
+      return;
     }
     const submittedKey = targetKey;
-    await runScoped(
-      { submitting: true },
-      { submitting: false },
-      async () => {
-        const created = await onCreateNote({
-          target_type: targetType,
-          target_id: targetId,
-          body: trimmed,
-          metric_ref: st.metricRef.trim() || null,
-          step_ref: parsedStep,
-        });
-        if (activeKeyRef.current !== submittedKey) return;
-        notesRes.setData((prev) => ({
-          targetKey: submittedKey,
-          unsupported: false,
-          loadError: null,
-          items: [created, ...(prev?.targetKey === submittedKey ? prev.items : [])],
-        }));
-        patch({ body: "", metricRef: "", stepRef: "" });
-      },
-      "Unable to post note",
-    );
+    setSubmitting(true);
+    setFormError(null);
+    try {
+      const created = await onCreateNote({
+        target_type: targetType,
+        target_id: targetId,
+        body: trimmed,
+        metric_ref: metricRef.trim() || null,
+        step_ref: parsedStep,
+      });
+      if (activeTargetKeyRef.current !== submittedKey) return;
+      setNotesState((prev) => ({
+        targetKey: submittedKey,
+        items: [created, ...(prev?.targetKey === submittedKey ? prev.items : [])],
+      }));
+      setBody("");
+      setMetricRef("");
+      setStepRef("");
+    } catch (error) {
+      if (activeTargetKeyRef.current === submittedKey) {
+        setFormError(error instanceof Error ? error.message : "Unable to post note");
+      }
+    } finally {
+      if (activeTargetKeyRef.current === submittedKey) setSubmitting(false);
+    }
   };
 
-  const handleDelete = (noteId: string) => {
+  const handleDelete = async (noteId: string) => {
     if (!onDeleteNote) return;
     const submittedKey = targetKey;
-    void runScoped(
-      { deletingId: noteId },
-      { deletingId: null },
-      async () => {
-        await onDeleteNote(noteId);
-        if (activeKeyRef.current !== submittedKey) return;
-        notesRes.setData((prev) =>
-          prev?.targetKey === submittedKey ? { ...prev, items: prev.items.filter((item) => item.id !== noteId) } : prev,
-        );
-      },
-      "Unable to delete note",
-    );
+    setDeletingId(noteId);
+    setFormError(null);
+    try {
+      await onDeleteNote(noteId);
+      if (activeTargetKeyRef.current !== submittedKey) return;
+      setNotesState((prev) =>
+        prev?.targetKey === submittedKey
+          ? { targetKey: submittedKey, items: prev.items.filter((item) => item.id !== noteId) }
+          : prev,
+      );
+    } catch (error) {
+      if (activeTargetKeyRef.current === submittedKey) {
+        setFormError(error instanceof Error ? error.message : "Unable to delete note");
+      }
+    } finally {
+      if (activeTargetKeyRef.current === submittedKey) setDeletingId(null);
+    }
   };
 
   const count = notes?.length ?? 0;
@@ -156,15 +156,17 @@ export function TeamNotesPanel({
     <section className="panel collab-notes-panel" aria-label="Team notes">
       <div className="panel-header">
         {collapsible ? (
-          U.accordionBtn(
-            open,
-            () => setOpen((v) => !v),
-            <>
-              <MessageSquare size={14} aria-hidden="true" />
-              <span className="metric-group-title">Team notes &amp; breakdowns</span>
-            </>,
-            { cls: "metric-group-toggle collab-notes-toggle", count },
-          )
+          <button
+            type="button"
+            className="metric-group-toggle collab-notes-toggle"
+            aria-expanded={open}
+            onClick={() => setOpen((value) => !value)}
+          >
+            {open ? <ChevronDown size={14} aria-hidden="true" /> : <ChevronRight size={14} aria-hidden="true" />}
+            <MessageSquare size={14} aria-hidden="true" />
+            <span className="metric-group-title">Team notes &amp; breakdowns</span>
+            <span className="metric-group-count">{count}</span>
+          </button>
         ) : (
           <div className="collab-notes-heading">
             <MessageSquare size={15} aria-hidden="true" />
@@ -181,19 +183,27 @@ export function TeamNotesPanel({
 
       {(!collapsible || open) && (
         <div className="collab-notes-body">
-          <U.FormError error={cur?.loadError} />
-          <U.FormError error={st.formError} />
+          {loadError && (
+            <div className="form-error" role="alert">
+              {loadError}
+            </div>
+          )}
+          {formError && (
+            <div className="form-error" role="alert">
+              {formError}
+            </div>
+          )}
 
           {onCreateNote && (
-            <form className="collab-note-form" onSubmit={(e) => void handleSubmit(e)}>
+            <form className="collab-note-form" onSubmit={(event) => void handleSubmit(event)}>
               <label className="field">
                 <span className="sr-only">Add team note</span>
                 <textarea
                   rows={2}
                   placeholder="Log an observation, hypothesis, or breakdown…"
-                  value={st.body}
-                  disabled={st.submitting}
-                  onChange={(e) => patch({ body: e.target.value })}
+                  value={body}
+                  disabled={submitting}
+                  onChange={(event) => setBody(event.target.value)}
                 />
               </label>
               <div className="collab-note-form-footer">
@@ -204,9 +214,9 @@ export function TeamNotesPanel({
                       type="text"
                       list={availableMetrics.length ? datalistId : undefined}
                       placeholder="e.g. val/loss"
-                      value={st.metricRef}
-                      disabled={st.submitting}
-                      onChange={(e) => patch({ metricRef: e.target.value })}
+                      value={metricRef}
+                      disabled={submitting}
+                      onChange={(event) => setMetricRef(event.target.value)}
                     />
                   </label>
                   {availableMetrics.length > 0 && (
@@ -222,19 +232,16 @@ export function TeamNotesPanel({
                       type="number"
                       min={0}
                       placeholder="optional"
-                      value={st.stepRef}
-                      disabled={st.submitting}
-                      onChange={(e) => patch({ stepRef: e.target.value })}
+                      value={stepRef}
+                      disabled={submitting}
+                      onChange={(event) => setStepRef(event.target.value)}
                     />
                   </label>
                 </div>
-                {U.btn(st.submitting ? "Posting…" : "Post note", undefined, {
-                  v: "p",
-                  type: "submit",
-                  icon: Send,
-                  size: 13,
-                  dis: st.submitting || !st.body.trim(),
-                })}
+                <button className="button button-primary" type="submit" disabled={submitting || !body.trim()}>
+                  <Send size={13} aria-hidden="true" />
+                  {submitting ? "Posting…" : "Post note"}
+                </button>
               </div>
             </form>
           )}
@@ -262,15 +269,18 @@ export function TeamNotesPanel({
                           {note.step_ref !== null ? ` @ ${note.step_ref.toLocaleString()}` : ""}
                         </span>
                       )}
-                      {canDelete &&
-                        U.btn(null, () => void handleDelete(note.id), {
-                          v: "i",
-                          cls: "icon-button-small collab-note-delete",
-                          icon: Trash2,
-                          aria: `Delete note by ${note.author}`,
-                          title: "Delete note",
-                          dis: st.deletingId === note.id,
-                        })}
+                      {canDelete && (
+                        <button
+                          type="button"
+                          className="icon-button icon-button-small collab-note-delete"
+                          aria-label={`Delete note by ${note.author}`}
+                          title="Delete note"
+                          disabled={deletingId === note.id}
+                          onClick={() => void handleDelete(note.id)}
+                        >
+                          <Trash2 size={12} aria-hidden="true" />
+                        </button>
+                      )}
                     </div>
                     <p className="collab-note-text">{note.body}</p>
                   </li>

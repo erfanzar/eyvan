@@ -3,20 +3,31 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-import { LayoutGrid, Square } from "lucide-react";
-import { useMemo, useState } from "react";
+import { ChevronDown, ChevronRight, LayoutGrid, Search, Square, X } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { EmptyState } from "../components/EmptyState";
 import { Heatmap } from "../components/Heatmap";
+import { LoadingState } from "../components/PageState";
+import { TrackingState } from "../components/TrackingState";
 import { filterMetricGroups, groupHistogramKeys, splitMetricKey } from "../lib/metricGrouping";
-import type * as T from "../types";
-import * as U from "../components/ui";
+import type { RunDetail, RunHistogramsOptions, RunHistogramsResponse } from "../types";
 
 export type HistogramLoader = (
   id: string,
-  opts: T.RunHistogramsOptions,
-  s: AbortSignal,
-) => Promise<T.RunHistogramsResponse>;
+  options: RunHistogramsOptions,
+  signal: AbortSignal,
+) => Promise<RunHistogramsResponse>;
 
-export function RunHistogram(p: {
+const BROWSER_PAGE_SIZE = 24;
+
+export function RunHistogram({
+  runId,
+  metricKey,
+  x,
+  loadHistograms,
+  revision,
+  onRetry,
+}: {
   runId: string;
   metricKey: string;
   x: string;
@@ -24,154 +35,251 @@ export function RunHistogram(p: {
   revision: number;
   onRetry: () => void;
 }) {
-  const { runId, metricKey, x, loadHistograms, revision, onRetry } = p;
-  const res = U.useQuery(
-    (s) => loadHistograms(runId, { key: metricKey, x, points: 200, bins: 64 }, s),
-    [runId, metricKey, x, loadHistograms],
-    { rev: revision, keep: false },
-  );
-  const gate = U.trackingGate(res, "Loading histograms", onRetry);
-  if (gate) return gate;
-  const data = res.data!;
-  if (!data.columns.length || data.edges.length < 2)
-    return U.empty("No histogram snapshots", "No data for this key and axis. Log distributions with run.histogram().");
+  const query = JSON.stringify([runId, metricKey, x]);
+  const [result, setResult] = useState<{ query: string; data?: RunHistogramsResponse; error?: Error } | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    loadHistograms(runId, { key: metricKey, x, points: 200, bins: 64 }, controller.signal)
+      .then((data) => {
+        if (!controller.signal.aborted) setResult({ query, data });
+      })
+      .catch((reason: unknown) => {
+        if (!controller.signal.aborted)
+          setResult((prev) =>
+            prev?.query === query && prev.data
+              ? prev
+              : { query, error: reason instanceof Error ? reason : new Error("Unable to load histograms") },
+          );
+      });
+    return () => controller.abort();
+  }, [runId, metricKey, x, query, loadHistograms, revision]);
+  if (result?.query !== query) return <LoadingState label="Loading histograms" />;
+  if (result.error) return <TrackingState error={result.error} onRetry={onRetry} />;
+  if (!result.data?.columns.length || result.data.edges.length < 2)
+    return (
+      <EmptyState
+        title="No histogram snapshots"
+        detail="No data for this key and axis. Log distributions with run.histogram()."
+      />
+    );
   return (
     <>
-      <Heatmap key={`${runId}\0${metricKey}\0${x}`} data={data} />
+      <Heatmap key={query} data={result.data} />
       <div className="chart-readout">
-        <span>{data.total.toLocaleString()} snapshots</span>
-        <span>Rank {data.rank}</span>
-        <span>{data.downsampled ? "Selected columns" : "All columns"}</span>
+        <span>{result.data.total.toLocaleString()} snapshots</span>
+        <span>Rank {result.data.rank}</span>
+        <span>{result.data.downsampled ? "Selected columns" : "All columns"}</span>
       </div>
     </>
   );
 }
 
-export function RunHistograms(p: U.RunSubProps & { loadHistograms: HistogramLoader }) {
-  const { run, loadHistograms, revision, onRetry } = p;
-  const [st, patch] = U.usePatch({ sel: "", x: "step", q: "", cmp: null as string | null });
-  const [expOv, setExpOv] = useState<Record<string, boolean>>({});
-  const [limits, setLimits] = useState<Record<string, number>>({});
+export function RunHistograms({
+  run,
+  loadHistograms,
+  revision,
+  onRetry,
+}: {
+  run: RunDetail;
+  loadHistograms: HistogramLoader;
+  revision: number;
+  onRetry: () => void;
+}) {
+  const [selected, setSelected] = useState("");
+  const [x, setX] = useState("step");
+  const [search, setSearch] = useState("");
+  const [compareGroupId, setCompareGroupId] = useState<string | null>(null);
+  const [expandedOverrides, setExpandedOverrides] = useState<Record<string, boolean>>({});
+  const [groupLimits, setGroupLimits] = useState<Record<string, number>>({});
 
-  const allGroups = useMemo(() => groupHistogramKeys(run.hist_keys ?? []), [run.hist_keys]);
-  const { orderedKeys, byKey, byId } = useMemo(() => {
-    const keys: string[] = [],
-      kMap = new Map<string, (typeof allGroups)[number]>(),
-      idMap = new Map<string, (typeof allGroups)[number]>();
-    for (const g of allGroups) {
-      idMap.set(g.id, g);
-      for (const k of g.keys) {
-        keys.push(k);
-        kMap.set(k, g);
-      }
-    }
-    return { orderedKeys: keys, byKey: kMap, byId: idMap };
-  }, [allGroups]);
-  const filtered = useMemo(() => filterMetricGroups(allGroups, st.q), [allGroups, st.q]);
-  const axes = useMemo(() => [...new Set(["step", "time", ...run.axes])], [run.axes]);
+  const rawKeys = run.hist_keys ?? [];
+  const allGroups = useMemo(() => groupHistogramKeys(rawKeys), [rawKeys]);
+  const orderedKeys = useMemo(() => allGroups.flatMap((group) => group.keys), [allGroups]);
+  const filteredGroups = useMemo(() => filterMetricGroups(allGroups, search), [allGroups, search]);
+  const searchActive = search.trim().length > 0;
 
-  const key = byKey.has(st.sel) ? st.sel : orderedKeys[0];
-  if (!key) return U.empty("No histograms yet", "Log distributions with run.histogram() to populate the heatmap.");
+  // Always default to the highest-priority key (e.g. rl/reward_dist before parameters/*).
+  const key = orderedKeys.includes(selected) ? selected : orderedKeys[0];
 
-  const activeGroup = byKey.get(key) ?? allGroups[0],
-    cmpGroup = st.cmp ? (byId.get(st.cmp) ?? null) : null;
-  const comparing = Boolean(cmpGroup && cmpGroup.keys.length >= 2),
-    canCompare = Boolean(activeGroup && activeGroup.keys.length >= 2 && activeGroup.keys.length <= 8);
-  const searchActive = st.q.trim().length > 0,
-    matched = filtered.reduce((s, g) => s + g.keys.length, 0);
-  const showSidebar = allGroups.length > 1 || orderedKeys.length > 6;
-  const pickKey = (sel: string) => patch({ sel, cmp: null });
-  const stageKeys = comparing && cmpGroup ? cmpGroup.keys : [key];
+  const activeGroup = useMemo(
+    () => allGroups.find((group) => group.keys.includes(key)) ?? allGroups[0],
+    [allGroups, key],
+  );
+  const compareGroup = useMemo(
+    () => (compareGroupId ? (allGroups.find((group) => group.id === compareGroupId) ?? null) : null),
+    [allGroups, compareGroupId],
+  );
+
+  if (!key)
+    return (
+      <EmptyState title="No histograms yet" detail="Log distributions with run.histogram() to populate the heatmap." />
+    );
+
+  const canCompareActiveGroup = Boolean(activeGroup && activeGroup.keys.length >= 2 && activeGroup.keys.length <= 8);
+  const comparing = Boolean(compareGroup && compareGroup.keys.length >= 2);
+  const matchedCount = filteredGroups.reduce((sum, group) => sum + group.keys.length, 0);
 
   return (
     <div className="page-stack">
       <div className="tracking-toolbar charts-toolbar">
         <div className="charts-toolbar-controls">
-          {U.sel("Key", key, pickKey, undefined, {
-            aria: "Histogram key",
-            ch: allGroups.map((g) => (
-              <optgroup key={g.id} label={`${g.label} (${g.keys.length})`}>
-                {g.keys.map((k) => (
-                  <option key={k} value={k}>
-                    {k}
-                  </option>
-                ))}
-              </optgroup>
-            )),
-          })}
-          {U.sel("X axis", st.x, (x) => patch({ x }), axes, { aria: "Histogram X axis" })}
-          {canCompare &&
-            activeGroup &&
-            U.btn(
-              comparing && cmpGroup?.id === activeGroup.id
-                ? "Single view"
-                : `Compare ${activeGroup.label} (${activeGroup.keys.length})`,
-              () => patch((prev) => ({ cmp: prev.cmp === activeGroup.id ? null : activeGroup.id })),
-              {
-                icon: comparing && cmpGroup?.id === activeGroup.id ? Square : LayoutGrid,
-                cls: comparing && cmpGroup?.id === activeGroup.id ? "dock-toggle-active" : undefined,
-              },
-            )}
+          <label>
+            Key{" "}
+            <select
+              aria-label="Histogram key"
+              value={key}
+              onChange={(event) => {
+                setSelected(event.target.value);
+                setCompareGroupId(null);
+              }}
+            >
+              {allGroups.map((group) => (
+                <optgroup key={group.id} label={`${group.label} (${group.keys.length})`}>
+                  {group.keys.map((itemKey) => (
+                    <option key={itemKey} value={itemKey}>
+                      {itemKey}
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
+          </label>
+          <label>
+            X axis{" "}
+            <select aria-label="Histogram X axis" value={x} onChange={(event) => setX(event.target.value)}>
+              {[...new Set(["step", "time", ...run.axes])].map((axis) => (
+                <option key={axis} value={axis}>
+                  {axis}
+                </option>
+              ))}
+            </select>
+          </label>
+          {canCompareActiveGroup && activeGroup && (
+            <button
+              type="button"
+              className={`button button-secondary${comparing && compareGroup?.id === activeGroup.id ? " dock-toggle-active" : ""}`}
+              onClick={() => setCompareGroupId((current) => (current === activeGroup.id ? null : activeGroup.id))}
+            >
+              {comparing && compareGroup?.id === activeGroup.id ? (
+                <>
+                  <Square size={12} aria-hidden="true" />
+                  Single view
+                </>
+              ) : (
+                <>
+                  <LayoutGrid size={12} aria-hidden="true" />
+                  Compare {activeGroup.label} ({activeGroup.keys.length})
+                </>
+              )}
+            </button>
+          )}
         </div>
         <span>
-          {U.plural(orderedKeys.length, "distribution")} · {U.plural(allGroups.length, "group")}
+          {orderedKeys.length.toLocaleString()} {orderedKeys.length === 1 ? "distribution" : "distributions"} ·{" "}
+          {allGroups.length} {allGroups.length === 1 ? "group" : "groups"}
         </span>
       </div>
 
-      <div className={`histogram-layout${showSidebar ? " histogram-layout-split" : ""}`}>
-        {showSidebar && (
+      <div
+        className={`histogram-layout${allGroups.length > 1 || orderedKeys.length > 6 ? " histogram-layout-split" : ""}`}
+      >
+        {(allGroups.length > 1 || orderedKeys.length > 6) && (
           <aside className="histogram-browser" aria-label="Histogram distributions">
             <div className="histogram-browser-search">
-              {U.clearSearch(
-                st.q,
-                (q) => patch({ q }),
-                "Filter histograms",
-                "Clear histogram filter",
-                "Filter distributions…",
-              )}
+              <label className="search-field">
+                <Search size={13} aria-hidden="true" />
+                <span className="sr-only">Filter histograms</span>
+                <input
+                  type="search"
+                  aria-label="Filter histograms"
+                  placeholder="Filter distributions…"
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                />
+                {search && (
+                  <button
+                    type="button"
+                    className="search-clear"
+                    aria-label="Clear histogram filter"
+                    onClick={() => setSearch("")}
+                  >
+                    <X size={12} aria-hidden="true" />
+                  </button>
+                )}
+              </label>
               <span className="histogram-browser-count">
-                {searchActive ? `${matched} / ${orderedKeys.length}` : `${orderedKeys.length} keys`}
+                {searchActive ? `${matchedCount} / ${orderedKeys.length}` : `${orderedKeys.length} keys`}
               </span>
             </div>
-            {filtered.length ? (
+
+            {filteredGroups.length ? (
               <div className="histogram-group-list">
-                {filtered.map((g) => {
-                  const open = searchActive || (expOv[g.id] ?? g.defaultExpanded),
-                    limit = limits[g.id] ?? 24,
-                    vis = g.keys.slice(0, limit),
-                    hidden = g.keys.length - vis.length;
+                {filteredGroups.map((group) => {
+                  const expanded = searchActive
+                    ? true
+                    : group.id in expandedOverrides
+                      ? expandedOverrides[group.id]
+                      : group.defaultExpanded;
+                  const limit = groupLimits[group.id] ?? BROWSER_PAGE_SIZE;
+                  const visibleKeys = group.keys.slice(0, limit);
+                  const hiddenCount = Math.max(0, group.keys.length - visibleKeys.length);
                   return (
-                    <div key={g.id} className="histogram-group" data-hist-group={g.id}>
-                      {U.accordionBtn(
-                        open,
-                        () => setExpOv((o) => ({ ...o, [g.id]: !open })),
-                        <>
-                          <span className="histogram-group-label">{g.label}</span>
-                          <span className="histogram-group-count">{g.keys.length}</span>
-                        </>,
-                        { cls: "histogram-group-toggle", size: 13 },
-                      )}
-                      {open && (
+                    <div key={group.id} className="histogram-group" data-hist-group={group.id}>
+                      <button
+                        type="button"
+                        className="histogram-group-toggle"
+                        aria-expanded={expanded}
+                        onClick={() =>
+                          setExpandedOverrides((prev) => ({
+                            ...prev,
+                            [group.id]: !expanded,
+                          }))
+                        }
+                      >
+                        {expanded ? (
+                          <ChevronDown size={13} aria-hidden="true" />
+                        ) : (
+                          <ChevronRight size={13} aria-hidden="true" />
+                        )}
+                        <span className="histogram-group-label">{group.label}</span>
+                        <span className="histogram-group-count">{group.keys.length}</span>
+                      </button>
+                      {expanded && (
                         <div className="histogram-key-list">
-                          {vis.map((k) => {
-                            const { prefix, leaf } = splitMetricKey(k),
-                              active = !comparing && k === key;
-                            return U.rb(
-                              <>
+                          {visibleKeys.map((itemKey) => {
+                            const { prefix, leaf } = splitMetricKey(itemKey);
+                            const isSelected = !comparing && itemKey === key;
+                            return (
+                              <button
+                                key={itemKey}
+                                type="button"
+                                className={`histogram-key-item${isSelected ? " histogram-key-item-active" : ""}`}
+                                aria-pressed={isSelected}
+                                title={itemKey}
+                                onClick={() => {
+                                  setSelected(itemKey);
+                                  setCompareGroupId(null);
+                                }}
+                              >
                                 {prefix && <span className="chart-key-prefix">{prefix}</span>}
                                 <span className="chart-key-leaf">{leaf}</span>
-                              </>,
-                              () => pickKey(k),
-                              `histogram-key-item${active ? " histogram-key-item-active" : ""}`,
-                              { key: k, pressed: active, title: k },
+                              </button>
                             );
                           })}
-                          {hidden > 0 &&
-                            U.rb(
-                              `Show +${Math.min(48, hidden)} more (${hidden} remaining)`,
-                              () => setLimits((o) => ({ ...o, [g.id]: limit + 48 })),
-                              "histogram-show-more",
-                            )}
+                          {hiddenCount > 0 && (
+                            <button
+                              type="button"
+                              className="histogram-show-more"
+                              onClick={() =>
+                                setGroupLimits((prev) => ({
+                                  ...prev,
+                                  [group.id]: limit + 48,
+                                }))
+                              }
+                            >
+                              Show +{Math.min(48, hiddenCount)} more ({hiddenCount} remaining)
+                            </button>
+                          )}
                         </div>
                       )}
                     </div>
@@ -185,24 +293,43 @@ export function RunHistograms(p: U.RunSubProps & { loadHistograms: HistogramLoad
         )}
 
         <div className="histogram-stage">
-          <div className={comparing ? "run-chart-grid" : undefined}>
-            {stageKeys.map((k, idx) =>
-              U.chartCell(
-                `h.${String(idx + 1).padStart(2, "0")}`,
-                comparing ? k : `${k} · histogram over time`,
-                "64 bins",
-                <RunHistogram
-                  runId={run.run_id}
-                  metricKey={k}
-                  x={st.x}
-                  loadHistograms={loadHistograms}
-                  revision={revision}
-                  onRetry={onRetry}
-                />,
-                { cls: "histogram-panel", as: "section", key: k, titleAttr: k },
-              ),
-            )}
-          </div>
+          {comparing && compareGroup ? (
+            <div className="run-chart-grid">
+              {compareGroup.keys.map((itemKey, idx) => (
+                <section className="run-chart-cell histogram-panel" key={itemKey}>
+                  <div className="chart-cell-heading">
+                    <span className="cell-index">h.{String(idx + 1).padStart(2, "0")}</span>
+                    <h4 title={itemKey}>{itemKey}</h4>
+                    <span>64 bins</span>
+                  </div>
+                  <RunHistogram
+                    runId={run.run_id}
+                    metricKey={itemKey}
+                    x={x}
+                    loadHistograms={loadHistograms}
+                    revision={revision}
+                    onRetry={onRetry}
+                  />
+                </section>
+              ))}
+            </div>
+          ) : (
+            <section className="run-chart-cell histogram-panel">
+              <div className="chart-cell-heading">
+                <span className="cell-index">h.01</span>
+                <h4 title={key}>{key} · histogram over time</h4>
+                <span>64 bins</span>
+              </div>
+              <RunHistogram
+                runId={run.run_id}
+                metricKey={key}
+                x={x}
+                loadHistograms={loadHistograms}
+                revision={revision}
+                onRetry={onRetry}
+              />
+            </section>
+          )}
         </div>
       </div>
     </div>

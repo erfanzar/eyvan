@@ -14,16 +14,17 @@ import {
   Layers,
   Pause,
   Play,
+  Search,
   Sparkles,
   WrapText,
+  X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import { useCopyFeedback } from "../lib/clipboard";
-import { downloadTextFile } from "../lib/format";
+import { ErrorCard } from "./ErrorCard";
+import { copyTextToClipboard } from "../lib/clipboard";
 import { enrichLogEntry, parseAnsiSegments, processLogEntries, type ProcessedLogRow } from "../lib/logFormat";
 import type { LogEntry } from "../types";
-import * as U from "./ui";
 
 const LOG_LEVELS = ["all", "DEBUG", "INFO", "WARN", "ERROR"] as const;
 const PIN_TO_BOTTOM_PX = 48;
@@ -43,52 +44,56 @@ export interface LogViewerProps {
 
 function AnsiMessage({ text }: { text: string }) {
   const segments = useMemo(() => parseAnsiSegments(text), [text]);
-  if (!segments.length) return null;
-  const styled = (s: (typeof segments)[number]) =>
-    Boolean(s.color || s.bg || s.bold || s.dim || s.italic || s.underline);
-  if (segments.length === 1 && !styled(segments[0])) return <>{segments[0].text}</>;
+  if (segments.length === 0) return null;
+  if (
+    segments.length === 1 &&
+    !segments[0].color &&
+    !segments[0].bg &&
+    !segments[0].bold &&
+    !segments[0].dim &&
+    !segments[0].italic &&
+    !segments[0].underline
+  ) {
+    return <>{segments[0].text}</>;
+  }
   return (
     <>
-      {segments.map((s, i) =>
-        styled(s) ? (
+      {segments.map((seg, idx) => {
+        const hasStyle = Boolean(seg.color || seg.bg || seg.bold || seg.dim || seg.italic || seg.underline);
+        if (!hasStyle) return <span key={idx}>{seg.text}</span>;
+        return (
           <span
-            key={i}
+            key={idx}
             style={{
-              color: s.color,
-              backgroundColor: s.bg,
-              fontWeight: s.bold ? 600 : undefined,
-              opacity: s.dim ? 0.68 : undefined,
-              fontStyle: s.italic ? "italic" : undefined,
-              textDecoration: s.underline ? "underline" : undefined,
+              color: seg.color,
+              backgroundColor: seg.bg,
+              fontWeight: seg.bold ? 600 : undefined,
+              opacity: seg.dim ? 0.68 : undefined,
+              fontStyle: seg.italic ? "italic" : undefined,
+              textDecoration: seg.underline ? "underline" : undefined,
             }}
           >
-            {s.text}
+            {seg.text}
           </span>
-        ) : (
-          <span key={i}>{s.text}</span>
-        ),
-      )}
+        );
+      })}
     </>
   );
 }
 
-const formatLogTime = (ts?: string) =>
-  !ts
-    ? ""
-    : ts.length >= 23 && (ts[10] === "T" || ts[10] === " ")
-      ? ts.slice(11, 23)
-      : (/(\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?)/.exec(ts)?.[1] ?? ts.slice(0, 12));
+function formatLogTime(timestamp?: string): string {
+  if (!timestamp) return "";
+  if (timestamp.length >= 23 && (timestamp[10] === "T" || timestamp[10] === " ")) {
+    return timestamp.slice(11, 23);
+  }
+  const timeMatch = /(\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?)/.exec(timestamp);
+  return timeMatch ? timeMatch[1] : timestamp.slice(0, 12);
+}
 
-const formatRowPlainText = (row: ProcessedLogRow) =>
-  [
-    row.entry.timestamp ? `[${row.entry.timestamp}]` : null,
-    row.entry.level ?? null,
-    row.ranks.length > 1 ? `[${row.ranks.join(", ")}]` : row.entry.rank ? `[${row.entry.rank}]` : null,
-    row.entry.component ? `(${row.entry.component})` : null,
-    row.entry.plainText,
-  ]
-    .filter(Boolean)
-    .join(" ");
+function formatRanksSummary(ranks: string[]): string {
+  if (ranks.length <= 1) return ranks[0] ?? "";
+  return `${ranks.length} ranks`;
+}
 
 export function LogViewer({
   entries,
@@ -102,142 +107,237 @@ export function LogViewer({
   droppedCount,
   bufferLimit,
 }: LogViewerProps) {
-  const [st, patch] = U.usePatch({
-    q: "",
-    level: "all" as (typeof LOG_LEVELS)[number],
-    rank: "all",
-    dedupe: true,
-    collapseProgress: true,
-    wrapLines: true,
-    showJump: false,
-  });
+  const [logQuery, setLogQuery] = useState("");
+  const [logLevel, setLogLevel] = useState<(typeof LOG_LEVELS)[number]>("all");
+  const [rankFilter, setRankFilter] = useState("all");
+  const [dedupe, setDedupe] = useState(true);
+  const [collapseProgress, setCollapseProgress] = useState(true);
+  const [wrapLines, setWrapLines] = useState(true);
   const [expandedRowIds, setExpandedRowIds] = useState<Set<string>>(() => new Set());
-  const { copiedKey, copy } = useCopyFeedback(1500);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedAll, setCopiedAll] = useState(false);
+  const [showJumpButton, setShowJumpButton] = useState(false);
+
   const streamRef = useRef<HTMLDivElement | null>(null);
   const pinnedRef = useRef(true);
 
+  // Reset per-workload filter expansion state on workload switch.
   useEffect(() => {
-    patch({ rank: "all" });
+    setRankFilter("all");
     setExpandedRowIds(new Set());
-  }, [workloadId, patch]);
+  }, [workloadId]);
 
   const enriched = useMemo(() => entries.map(enrichLogEntry), [entries]);
+
+  // Distinct ranks sorted numerically (`rank 0`, `rank 1`, ..., `rank 15`) with raw line counts.
   const rankOptions = useMemo(() => {
     const counts = new Map<string, { rank: string; num: number; count: number }>();
     for (const item of enriched) {
       if (!item.rank) continue;
-      const cur = counts.get(item.rank);
-      if (cur) cur.count += 1;
+      const existing = counts.get(item.rank);
+      if (existing) existing.count += 1;
       else counts.set(item.rank, { rank: item.rank, num: item.rankNumber ?? Number.MAX_SAFE_INTEGER, count: 1 });
     }
     return [...counts.values()].sort((a, b) => a.num - b.num || a.rank.localeCompare(b.rank));
   }, [enriched]);
 
-  const rankFiltered = useMemo(
-    () => (st.rank === "all" ? enriched : enriched.filter((i) => i.rank === st.rank)),
-    [enriched, st.rank],
-  );
+  // Level counts across the current rank filter for informative level badges.
   const levelCounts = useMemo(() => {
-    const counts: Record<string, number> = { all: rankFiltered.length, DEBUG: 0, INFO: 0, WARN: 0, ERROR: 0 };
-    for (const item of rankFiltered) if (item.level && item.level in counts) counts[item.level] += 1;
+    const counts: Record<string, number> = { all: 0, DEBUG: 0, INFO: 0, WARN: 0, ERROR: 0 };
+    for (const item of enriched) {
+      if (rankFilter !== "all" && item.rank !== rankFilter) continue;
+      counts.all += 1;
+      if (item.level && item.level in counts) counts[item.level] += 1;
+    }
     return counts;
-  }, [rankFiltered]);
-  const processedRows = useMemo(
-    () => processLogEntries(rankFiltered, { dedupe: st.dedupe, collapseProgress: st.collapseProgress }),
-    [rankFiltered, st.dedupe, st.collapseProgress],
+  }, [enriched, rankFilter]);
+
+  // Apply rank filter before deduping so selecting a specific rank shows only that rank's stream.
+  const rankFiltered = useMemo(
+    () => (rankFilter === "all" ? enriched : enriched.filter((item) => item.rank === rankFilter)),
+    [enriched, rankFilter],
   );
+
+  const processedRows = useMemo(
+    () => processLogEntries(rankFiltered, { dedupe, collapseProgress }),
+    [rankFiltered, dedupe, collapseProgress],
+  );
+
   const visibleRows = useMemo(() => {
-    const q = st.q.trim().toLowerCase();
+    const query = logQuery.trim().toLowerCase();
     return processedRows.filter((row) => {
       const { entry } = row;
-      if (st.level !== "all" && entry.level !== st.level) return false;
+      if (logLevel !== "all" && entry.level !== logLevel) return false;
+      if (!query) return true;
       return (
-        !q ||
-        entry.plainText.toLowerCase().includes(q) ||
-        (entry.component?.toLowerCase().includes(q) ?? false) ||
-        (entry.rank?.toLowerCase().includes(q) ?? false) ||
-        row.ranks.some((r) => r.toLowerCase().includes(q))
+        entry.plainText.toLowerCase().includes(query) ||
+        (entry.component?.toLowerCase().includes(query) ?? false) ||
+        (entry.rank?.toLowerCase().includes(query) ?? false) ||
+        row.ranks.some((r) => r.toLowerCase().includes(query))
       );
     });
-  }, [processedRows, st.level, st.q]);
+  }, [processedRows, logLevel, logQuery]);
 
-  const collapsedCount = Math.max(0, rankFiltered.length - processedRows.length);
+  const rawInScope = rankFiltered.length;
+  const collapsedCount = Math.max(0, rawInScope - processedRows.length);
   const hasMetadata = useMemo(
     () => visibleRows.some((r) => Boolean(r.entry.timestamp || r.entry.level || r.entry.rank || r.entry.component)),
     [visibleRows],
   );
 
   useEffect(() => {
-    const el = streamRef.current;
-    if (following && el && pinnedRef.current) el.scrollTop = el.scrollHeight;
+    const element = streamRef.current;
+    if (!following || !element || !pinnedRef.current) return;
+    element.scrollTop = element.scrollHeight;
   }, [visibleRows, following]);
 
-  const toggleExpand = (id: string) => setExpandedRowIds((prev) => U.toggleSet(prev, id));
-  const downloadVisibleLogs = () =>
-    downloadTextFile(`${workloadId}-logs.log`, visibleRows.map(formatRowPlainText).join("\n"));
+  const toggleExpandRow = (id: string) => {
+    setExpandedRowIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
-  const toggles = [
-    ["dedupe", st.dedupe, Layers, "Dedupe", "Merge identical lines across ranks and consecutive repeats"],
-    [
-      "collapseProgress",
-      st.collapseProgress,
-      Sparkles,
-      "Fold bars",
-      "Collapse sequential tqdm progress bar ticks into the latest update",
-    ],
-    ["wrapLines", st.wrapLines, WrapText, "Wrap", "Toggle line wrapping"],
-  ] as const;
-  const hasActiveFilters = Boolean(st.q.trim() || st.level !== "all" || st.rank !== "all");
-  const copiedAll = copiedKey === "__all__";
+  const formatRowPlainText = (row: ProcessedLogRow) => {
+    const parts = [
+      row.entry.timestamp ? `[${row.entry.timestamp}]` : null,
+      row.entry.level ?? null,
+      row.ranks.length > 1 ? `[${row.ranks.join(", ")}]` : row.entry.rank ? `[${row.entry.rank}]` : null,
+      row.entry.component ? `(${row.entry.component})` : null,
+      row.entry.plainText,
+    ].filter(Boolean);
+    return parts.join(" ");
+  };
+
+  const copySingleRow = async (row: ProcessedLogRow) => {
+    if (await copyTextToClipboard(formatRowPlainText(row))) {
+      setCopiedId(row.id);
+      globalThis.setTimeout(() => setCopiedId((cur) => (cur === row.id ? null : cur)), 1400);
+    }
+  };
+
+  const copyVisibleLogs = async () => {
+    const text = visibleRows.map(formatRowPlainText).join("\n");
+    if (await copyTextToClipboard(text)) {
+      setCopiedAll(true);
+      globalThis.setTimeout(() => setCopiedAll(false), 1600);
+    }
+  };
+
+  const downloadVisibleLogs = () => {
+    const text = visibleRows.map(formatRowPlainText).join("\n");
+    const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = url;
+    anchor.download = `${workloadId}-logs.log`;
+    anchor.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const jumpToBottom = () => {
+    const element = streamRef.current;
+    if (!element) return;
+    pinnedRef.current = true;
+    element.scrollTop = element.scrollHeight;
+    setShowJumpButton(false);
+  };
+
+  const hasActiveFilters = Boolean(logQuery.trim() || logLevel !== "all" || rankFilter !== "all");
 
   return (
     <section className="panel logs-panel">
       <div className="table-toolbar log-toolbar">
-        {U.clearSearch(
-          st.q,
-          (q) => patch({ q }),
-          "Search logs",
-          "Clear log search",
-          "Search log output, component, or rank…",
-          "search-field log-search-field",
-          14,
-        )}
-
-        {U.segmented(
-          "Filter log level",
-          st.level,
-          (level) => patch({ level }),
-          LOG_LEVELS.map((l) => [
-            l,
-            <>
-              {l === "all" ? "ALL" : l}
-              {l !== "all" && levelCounts[l] > 0 && <span className="log-level-count">{levelCounts[l]}</span>}
-            </>,
-          ]),
-          { cls: "segmented segmented-mono" },
-        )}
-
-        {rankOptions.length > 1 &&
-          U.sel(
-            "Filter by rank",
-            st.rank,
-            (rank) => patch({ rank }),
-            [
-              ["all", `All ranks (${rankOptions.length})`],
-              ...rankOptions.map((i) => [i.rank, `${i.rank} (${i.count})`] as const),
-            ],
-            { cls: "select-field log-rank-select", sr: true },
+        <label className="search-field log-search-field">
+          <Search size={14} aria-hidden="true" />
+          <span className="sr-only">Search logs</span>
+          <input
+            type="search"
+            placeholder="Search log output, component, or rank…"
+            value={logQuery}
+            onChange={(event) => setLogQuery(event.target.value)}
+          />
+          {logQuery && (
+            <button
+              type="button"
+              className="search-clear"
+              aria-label="Clear log search"
+              onClick={() => setLogQuery("")}
+            >
+              <X size={12} aria-hidden="true" />
+            </button>
           )}
+        </label>
+
+        <div className="segmented segmented-mono" role="group" aria-label="Filter log level">
+          {LOG_LEVELS.map((level) => {
+            const count = levelCounts[level] ?? 0;
+            return (
+              <button
+                key={level}
+                type="button"
+                className={logLevel === level ? "segment-active" : ""}
+                aria-pressed={logLevel === level}
+                onClick={() => setLogLevel(level)}
+              >
+                {level === "all" ? "ALL" : level}
+                {level !== "all" && count > 0 && <span className="log-level-count">{count}</span>}
+              </button>
+            );
+          })}
+        </div>
+
+        {rankOptions.length > 1 && (
+          <label className="select-field log-rank-select">
+            <span className="sr-only">Filter by rank</span>
+            <select
+              aria-label="Filter by rank"
+              value={rankFilter}
+              onChange={(event) => setRankFilter(event.target.value)}
+            >
+              <option value="all">All ranks ({rankOptions.length})</option>
+              {rankOptions.map((item) => (
+                <option key={item.rank} value={item.rank}>
+                  {item.rank} ({item.count})
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
 
         <div className="log-toolbar-toggles" role="group" aria-label="Log view options">
-          {toggles.map(([key, active, icon, label, title]) =>
-            U.rb(label, () => patch({ [key]: !active }), `log-toggle-chip${active ? " log-toggle-chip-active" : ""}`, {
-              key: label,
-              icon,
-              pressed: active,
-              title,
-            }),
-          )}
+          <button
+            type="button"
+            className={`log-toggle-chip${dedupe ? " log-toggle-chip-active" : ""}`}
+            aria-pressed={dedupe}
+            title="Merge identical lines across ranks and consecutive repeats"
+            onClick={() => setDedupe((v) => !v)}
+          >
+            <Layers size={12} aria-hidden="true" />
+            Dedupe
+          </button>
+          <button
+            type="button"
+            className={`log-toggle-chip${collapseProgress ? " log-toggle-chip-active" : ""}`}
+            aria-pressed={collapseProgress}
+            title="Collapse sequential tqdm progress bar ticks into the latest update"
+            onClick={() => setCollapseProgress((v) => !v)}
+          >
+            <Sparkles size={12} aria-hidden="true" />
+            Fold bars
+          </button>
+          <button
+            type="button"
+            className={`log-toggle-chip${wrapLines ? " log-toggle-chip-active" : ""}`}
+            aria-pressed={wrapLines}
+            title="Toggle line wrapping"
+            onClick={() => setWrapLines((v) => !v)}
+          >
+            <WrapText size={12} aria-hidden="true" />
+            Wrap
+          </button>
         </div>
 
         <span className="spacer" />
@@ -245,22 +345,24 @@ export function LogViewer({
         <div className="log-toolbar-actions">
           {visibleRows.length > 0 && (
             <>
-              {U.btn(null, () => void copy(visibleRows.map(formatRowPlainText).join("\n"), "__all__"), {
-                v: "i",
-                cls: "icon-button-bordered",
-                icon: copiedAll ? Check : Copy,
-                size: 13,
-                aria: "Copy visible logs",
-                title: copiedAll ? "Copied!" : "Copy visible logs",
-              })}
-              {U.btn(null, downloadVisibleLogs, {
-                v: "i",
-                cls: "icon-button-bordered",
-                icon: Download,
-                size: 13,
-                aria: "Download logs",
-                title: "Download visible logs (.log)",
-              })}
+              <button
+                type="button"
+                className="icon-button icon-button-bordered"
+                aria-label="Copy visible logs"
+                title={copiedAll ? "Copied!" : "Copy visible logs"}
+                onClick={() => void copyVisibleLogs()}
+              >
+                {copiedAll ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+              </button>
+              <button
+                type="button"
+                className="icon-button icon-button-bordered"
+                aria-label="Download logs"
+                title="Download visible logs (.log)"
+                onClick={downloadVisibleLogs}
+              >
+                <Download size={13} aria-hidden="true" />
+              </button>
             </>
           )}
           {following && (
@@ -268,20 +370,30 @@ export function LogViewer({
               {connected ? "Live" : "Reconnecting…"}
             </span>
           )}
-          {followAvailable &&
-            U.btn(following ? "Stop following" : "Follow", onToggleFollow, {
-              v: following ? "s" : "p",
-              icon: following ? Pause : Play,
-              size: 13,
-              pressed: following,
-              title: following
-                ? "Stop following and show the snapshot fetched with this page"
-                : "Stream this workload's output as it is produced",
-            })}
+          {followAvailable && (
+            <button
+              className={following ? "button button-secondary" : "button button-primary"}
+              type="button"
+              aria-pressed={following}
+              onClick={onToggleFollow}
+              title={
+                following
+                  ? "Stop following and show the snapshot fetched with this page"
+                  : "Stream this workload's output as it is produced"
+              }
+            >
+              {following ? <Pause size={13} aria-hidden="true" /> : <Play size={13} aria-hidden="true" />}
+              {following ? "Stop following" : "Follow"}
+            </button>
+          )}
         </div>
       </div>
 
-      {U.errCard(followError, "Log stream interrupted", { wrap: true })}
+      {followError && (
+        <div className="panel-alert-wrap">
+          <ErrorCard compact error={followError} context={{ fallbackTitle: "Log stream interrupted" }} />
+        </div>
+      )}
       {attemptNotice && (
         <div className="log-notice">
           <AlertTriangle size={14} aria-hidden="true" />
@@ -297,28 +409,29 @@ export function LogViewer({
 
       <div className="log-stream-wrap">
         <div
-          className={`log-stream${st.wrapLines ? "" : " log-stream-nowrap"}`}
+          className={`log-stream${wrapLines ? "" : " log-stream-nowrap"}`}
           role="log"
           aria-label="Workload logs"
           ref={streamRef}
-          onScroll={(e) => {
-            const el = e.currentTarget;
-            const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < PIN_TO_BOTTOM_PX;
+          onScroll={(event) => {
+            const element = event.currentTarget;
+            const atBottom = element.scrollHeight - element.scrollTop - element.clientHeight < PIN_TO_BOTTOM_PX;
             pinnedRef.current = atBottom;
-            patch({ showJump: !atBottom && el.scrollHeight > el.clientHeight + 80 });
+            setShowJumpButton(!atBottom && element.scrollHeight > element.clientHeight + 80);
           }}
         >
           {visibleRows.map((row) => {
             const { entry } = row;
-            const expanded = expandedRowIds.has(row.id);
-            const rankBadge = row.ranks.length > 1 ? `${row.ranks.length} ranks` : (row.ranks[0] ?? "");
-            const copied = copiedKey === row.id;
+            const isExpandable = row.mergedEntries.length > 1;
+            const isExpanded = expandedRowIds.has(row.id);
+            const isBare = !hasMetadata;
+            const levelClass = entry.level ? ` log-${entry.level.toLowerCase()}` : "";
+            const stderrClass = entry.stream === "stderr" ? " log-stderr" : "";
+            const rankBadgeText = row.ranks.length > 1 ? formatRanksSummary(row.ranks) : (row.ranks[0] ?? "");
             return (
               <div className="log-row-group" key={row.id}>
-                <div
-                  className={`log-line${entry.level ? ` log-${entry.level.toLowerCase()}` : ""}${entry.stream === "stderr" ? " log-stderr" : ""}${!hasMetadata ? " log-bare" : ""}`}
-                >
-                  {hasMetadata && (
+                <div className={`log-line${levelClass}${stderrClass}${isBare ? " log-bare" : ""}`}>
+                  {!isBare && (
                     <>
                       <time title={entry.timestamp ?? undefined}>{formatLogTime(entry.timestamp)}</time>
                       <span className="log-level-cell">
@@ -332,14 +445,22 @@ export function LogViewer({
                       </span>
                       <span className="log-source" title={row.ranks.join(", ") || undefined}>
                         {row.ranks.length > 1 ? (
-                          U.rb(rankBadge, () => toggleExpand(row.id), "log-dedupe-pill", {
-                            icon: expanded ? ChevronDown : ChevronRight,
-                            size: 10,
-                            expanded,
-                            title: `Identical on ${row.ranks.join(", ")} — click to inspect`,
-                          })
+                          <button
+                            type="button"
+                            className="log-dedupe-pill"
+                            aria-expanded={isExpanded}
+                            title={`Identical on ${row.ranks.join(", ")} — click to inspect`}
+                            onClick={() => toggleExpandRow(row.id)}
+                          >
+                            {isExpanded ? (
+                              <ChevronDown size={10} aria-hidden="true" />
+                            ) : (
+                              <ChevronRight size={10} aria-hidden="true" />
+                            )}
+                            {rankBadgeText}
+                          </button>
                         ) : (
-                          <span className="log-rank-text">{rankBadge}</span>
+                          <span className="log-rank-text">{rankBadgeText}</span>
                         )}
                       </span>
                     </>
@@ -360,29 +481,47 @@ export function LogViewer({
                         <AnsiMessage text={entry.displayText} />
                       </code>
                     )}
-                    {row.count > 1 &&
-                      row.ranks.length <= 1 &&
-                      U.rb(`×${row.count}`, () => toggleExpand(row.id), "log-repeat-pill", {
-                        expanded,
-                        title: `Repeated ${row.count} times — click to inspect`,
-                      })}
-                    {row.progressUpdates > 1 &&
-                      U.rb(`${row.progressUpdates} updates`, () => toggleExpand(row.id), "log-repeat-pill", {
-                        expanded,
-                        title: `${row.progressUpdates} progress updates collapsed — click to inspect`,
-                      })}
-                    {U.rb(null, () => void copy(formatRowPlainText(row), row.id), "log-copy-row", {
-                      icon: copied ? Check : Copy,
-                      size: 11,
-                      aria: "Copy log line",
-                      title: copied ? "Copied" : "Copy line",
-                    })}
+                    {row.count > 1 && row.ranks.length <= 1 && (
+                      <button
+                        type="button"
+                        className="log-repeat-pill"
+                        aria-expanded={isExpanded}
+                        title={`Repeated ${row.count} times — click to inspect`}
+                        onClick={() => toggleExpandRow(row.id)}
+                      >
+                        ×{row.count}
+                      </button>
+                    )}
+                    {row.progressUpdates > 1 && (
+                      <button
+                        type="button"
+                        className="log-repeat-pill"
+                        aria-expanded={isExpanded}
+                        title={`${row.progressUpdates} progress updates collapsed — click to inspect`}
+                        onClick={() => toggleExpandRow(row.id)}
+                      >
+                        {row.progressUpdates} updates
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="log-copy-row"
+                      aria-label="Copy log line"
+                      title={copiedId === row.id ? "Copied" : "Copy line"}
+                      onClick={() => void copySingleRow(row)}
+                    >
+                      {copiedId === row.id ? (
+                        <Check size={11} aria-hidden="true" />
+                      ) : (
+                        <Copy size={11} aria-hidden="true" />
+                      )}
+                    </button>
                   </div>
                 </div>
-                {row.mergedEntries.length > 1 && expanded && (
+                {isExpandable && isExpanded && (
                   <div className="log-expanded-group" role="region" aria-label="Collapsed log occurrences">
-                    {row.mergedEntries.map((sub, i) => (
-                      <div className="log-expanded-item" key={`${sub.id}-${i}`}>
+                    {row.mergedEntries.map((sub, idx) => (
+                      <div className="log-expanded-item" key={`${sub.id}-${idx}`}>
                         <time>{formatLogTime(sub.timestamp)}</time>
                         <span className="log-expanded-rank">{sub.rank ?? "—"}</span>
                         <code>{sub.plainText}</code>
@@ -402,34 +541,38 @@ export function LogViewer({
                 : entries.length === 0
                   ? "No log output captured yet."
                   : "No log entries match this filter."}
-              {hasActiveFilters &&
-                entries.length > 0 &&
-                U.btn("Clear log filters", () => patch({ q: "", level: "all", rank: "all" }), { v: "g" })}
+              {hasActiveFilters && entries.length > 0 && (
+                <button
+                  type="button"
+                  className="button button-ghost"
+                  onClick={() => {
+                    setLogQuery("");
+                    setLogLevel("all");
+                    setRankFilter("all");
+                  }}
+                >
+                  Clear log filters
+                </button>
+              )}
             </div>
           )}
         </div>
-        {st.showJump &&
-          U.rb(
-            "Jump to latest",
-            () => {
-              if (!streamRef.current) return;
-              pinnedRef.current = true;
-              streamRef.current.scrollTop = streamRef.current.scrollHeight;
-              patch({ showJump: false });
-            },
-            "log-jump-bottom",
-            { icon: ArrowDownToLine },
-          )}
+        {showJumpButton && (
+          <button type="button" className="log-jump-bottom" onClick={jumpToBottom}>
+            <ArrowDownToLine size={12} aria-hidden="true" />
+            Jump to latest
+          </button>
+        )}
       </div>
 
       <div className="log-footer">
         <span>
-          {U.plural(visibleRows.length, "line")} in view
+          {visibleRows.length.toLocaleString()} {visibleRows.length === 1 ? "line" : "lines"} in view
           {collapsedCount > 0 && (
             <>
               {" "}
               · <strong className="log-footer-em">{collapsedCount.toLocaleString()}</strong> duplicates/bars folded from{" "}
-              {rankFiltered.length.toLocaleString()} raw
+              {rawInScope.toLocaleString()} raw
             </>
           )}
         </span>
